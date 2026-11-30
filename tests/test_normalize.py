@@ -204,3 +204,27 @@ def test_audited_title_exclusions(title: str, excluded: bool) -> None:
     reason = rejection_reason(job(title=title, city="Toronto"), config.title_keywords, config.exclude_title_keywords,
                               config.exclude_companies, config.exclude_title_exceptions)
     assert (reason == "excluded_title") is excluded
+
+
+SANOFI_QC_MICRO = ("Perform microbiology testing of samples using aseptic technique, identify colonies, "
+                   "record results in LIMS and support laboratory investigations.")
+
+
+@pytest.mark.parametrize(("title", "description", "kept"), [
+    ("Technologist", SANOFI_QC_MICRO, True),
+    ("Micro Tech", "", True),  # keyword
+    ("FSQR Technician (1st and 2nd shift)", "", True),  # keyword
+    ("Bioassay Technologist", "", True),  # keyword
+    ("Technologist", "Run microbiology tests in the laboratory.", False),  # only two lab terms
+    ("Electronics Technician", "Solder circuit boards and test them on the bench.", False),
+    ("Senior Technologist", SANOFI_QC_MICRO, True),  # senior bench titles are an exception
+    ("Production Associate", SANOFI_QC_MICRO, False),  # not a bench title
+    ("Micro Market Attendant", "", False),
+    ("Packaging Technician", "Follow GMP, HACCP and food safety rules; support quality control.", False),
+])
+def test_bench_titles_pass_on_lab_descriptions(title: str, description: str, kept: bool) -> None:
+    config = load_config(Path("config.yaml"))
+    reason = rejection_reason(job(title=title, description=description, city="Toronto"), config.title_keywords,
+                              config.exclude_title_keywords, config.exclude_companies,
+                              config.exclude_title_exceptions)
+    assert reason == (None if kept else "title")

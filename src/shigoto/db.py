@@ -25,7 +25,7 @@ from shigoto.config import Config
 from shigoto.employer import conflicts, employer_link, external_apply_url, requisition
 from shigoto.models import Job, Liveness, SourceLink, job_json
 from shigoto.normalize import (RejectionReason, dedupe_key, norm_title, part_time_only, title_excluded,
-                               title_matches, too_far)
+                               title_matches, title_relevant, too_far)
 
 log = logging.getLogger(__name__)
 
@@ -728,10 +728,11 @@ class Store:
         cutoff = ((datetime.fromisoformat(now).date() - timedelta(days=config.max_posting_age_days)).isoformat()
                   if config.max_posting_age_days is not None else None)
         excluded = 0
-        rows = self.conn.execute("SELECT job_id, city, location, title, company, job_type, posted_date FROM jobs")
+        rows = self.conn.execute(
+            "SELECT job_id, city, location, title, description, company, job_type, posted_date FROM jobs")
         for row in rows.fetchall():
             passes = (row["city"] in cities and not too_far(row["location"], config.too_far_locations)
-                      and title_matches(row["title"], config.title_keywords)
+                      and title_relevant(row["title"], row["description"], config.title_keywords)
                       and not title_excluded(row["title"], config.exclude_title_keywords,
                                              config.exclude_title_exceptions)
                       and not title_matches(row["company"], config.exclude_companies)
