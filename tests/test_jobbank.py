@@ -87,6 +87,14 @@ def test_repeated_search_page_stops(monkeypatch: MonkeyPatch, store: Store) -> N
     assert store.get_meta(jb.HTML_SEARCH_LAST_SUCCESS) is None
 
 
+def test_reshuffled_page_of_seen_postings_continues(monkeypatch: MonkeyPatch, store: Store) -> None:
+    pages = {1: [1, 2], 2: [2, 1], 3: [3]}  # same-date postings reorder between requests
+    monkeypatch.setattr(jb._session, 'get_text',
+                        lambda url: search_page(pages[int(parse_qs(urlparse(url).query)['page'][0])], 75))
+    assert [job.source_id for job in jb.JobBankSource(['quality'], store)._search()] == ['1', '2', '3']
+    assert store.get_meta(jb.HTML_SEARCH_LAST_SUCCESS) is not None
+
+
 @pytest.mark.parametrize('markup', ['<main>Try again</main>', '<div class="job-posting-detail-requirements"></div>'])
 def test_unknown_empty_detail_is_retryable(monkeypatch: MonkeyPatch, markup: str) -> None:
     monkeypatch.setattr(jb._session, 'get_text', lambda url: markup)

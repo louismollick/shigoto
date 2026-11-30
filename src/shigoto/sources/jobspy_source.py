@@ -188,11 +188,13 @@ class JobSpySource:
                                 return
                         yield from found.values()
                         time.sleep(self.site.delay_seconds)
-                if not complete:
-                    continue
-                self.store.set_meta(f"{key}:last_success", started)
+                # A deep sweep counts once tried, even if incomplete: LinkedIn's 300-result sweep
+                # always hits the rate limit, so retrying it every run blocked the normal passes
+                # (two groups had no complete pass for 6-11 days, Nov 2026). Its partial rows are kept.
                 if full_sweep:
                     self.store.set_meta(f"{key}:last_full_sweep", started)
+                if complete:
+                    self.store.set_meta(f"{key}:last_success", started)
         finally:
             jobspy_logger.removeHandler(detector)
 

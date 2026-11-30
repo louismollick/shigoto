@@ -180,7 +180,8 @@ def test_enabled_zip_recruiter_is_registered(store: Store) -> None:
     assert "zip_recruiter" in {s.name for s in build_sources(config, CityMatcher(config.cities), store)}
 
 
-def test_later_city_failure_preserves_previous_checkpoints(store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_later_city_failure_keeps_checkpoint_but_spends_full_sweep(store: Store,
+                                                                   monkeypatch: pytest.MonkeyPatch) -> None:
     site = JobSpySite(site="indeed", full_sweep_days=7, delay_seconds=0)
     previous = "2026-10-01T12:00:00+00:00"
     store.set_meta("jobspy:indeed:last_success", previous)
@@ -200,7 +201,9 @@ def test_later_city_failure_preserves_previous_checkpoints(store: Store, monkeyp
     adapter.cities.append(City(name="Ottawa", jobspy_location="Ottawa, ON"))
     assert list(adapter.fetch()) == []
     assert calls == 4 and adapter.incomplete
-    assert store.get_meta("jobspy:indeed:last_success") == store.get_meta("jobspy:indeed:last_full_sweep") == previous
+    assert store.get_meta("jobspy:indeed:last_success") == previous
+    # The failed deep sweep is not retried next run; that run is a normal pass from the old checkpoint.
+    assert store.get_meta("jobspy:indeed:last_full_sweep") == "2026-10-13T12:00:00+00:00"
 
 
 @pytest.mark.parametrize("full_sweep", [False, True])
