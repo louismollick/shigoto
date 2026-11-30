@@ -180,7 +180,8 @@ def test_enabled_zip_recruiter_is_registered(store: Store) -> None:
     assert "zip_recruiter" in {s.name for s in build_sources(config, CityMatcher(config.cities), store)}
 
 
-def test_later_city_failure_preserves_previous_checkpoints(store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_later_city_failure_keeps_checkpoint_but_spends_full_sweep(store: Store,
+                                                                   monkeypatch: pytest.MonkeyPatch) -> None:
     site = JobSpySite(site="indeed", full_sweep_days=7, delay_seconds=0)
     previous = "2026-10-01T12:00:00+00:00"
     store.set_meta("jobspy:indeed:last_success", previous)
@@ -200,7 +201,9 @@ def test_later_city_failure_preserves_previous_checkpoints(store: Store, monkeyp
     adapter.cities.append(City(name="Ottawa", jobspy_location="Ottawa, ON"))
     assert list(adapter.fetch()) == []
     assert calls == 4 and adapter.incomplete
-    assert store.get_meta("jobspy:indeed:last_success") == store.get_meta("jobspy:indeed:last_full_sweep") == previous
+    assert store.get_meta("jobspy:indeed:last_success") == previous
+    # The failed deep sweep is not retried next run; that run is a normal pass from the old checkpoint.
+    assert store.get_meta("jobspy:indeed:last_full_sweep") == "2026-10-13T12:00:00+00:00"
 
 
 @pytest.mark.parametrize("full_sweep", [False, True])
@@ -309,6 +312,37 @@ def test_proxied_linkedin_waits_out_rate_limits(store: Store, monkeypatch: pytes
         assert calls == ["lab"] * _ATTEMPTS
         assert jobs == first_term
         assert adapter.incomplete
+
+
+def test_rate_limited_full_sweep_is_not_retried_next_run(store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
+    previous = "2026-10-01T12:00:00+00:00"
+    store.set_meta("jobspy:linkedin:last_success", previous)
+    store.set_meta("jobspy:linkedin:last_full_sweep", previous)
+    wanted: list[object] = []
+
+    def scrape(**kwargs: object) -> pd.DataFrame:
+        wanted.append(kwargs["results_wanted"])
+        logging.getLogger("jobspy.linkedin").error("LinkedIn response status code 429")
+        return pd.DataFrame()
+
+    monkeypatch.setenv("SHIGOTO_PROXY", "http://u:p@proxy:823")
+    monkeypatch.setattr("shigoto.sources.jobspy_source.scrape_jobs", scrape)
+    monkeypatch.setattr("shigoto.sources.jobspy_source.time.sleep", lambda _: None)
+    monkeypatch.setattr("shigoto.sources.jobspy_source.now_iso", lambda: "2026-10-13T12:00:00+00:00")
+    site = JobSpySite(site="linkedin", use_proxy=True, results_wanted=50, full_sweep_days=7,
+                      full_sweep_results_wanted=300, delay_seconds=0)
+    adapter = source(store, site)
+    list(adapter.fetch())  # every attempt is rate limited, so the source stops early
+    assert adapter.incomplete and wanted == [300] * _ATTEMPTS
+    assert store.get_meta("jobspy:linkedin:last_success") == previous
+    wanted.clear()
+    list(adapter.fetch())
+    assert wanted[0] == 50
+    # A group that never completed a pass doesn't retry the deep sweep either.
+    store.conn.execute("DELETE FROM meta WHERE key='jobspy:linkedin:last_success'")
+    wanted.clear()
+    list(adapter.fetch())
+    assert wanted[0] == 50
 
 
 def test_zip_recruiter_keeps_partial_rows_across_attempts(store: Store, monkeypatch: pytest.MonkeyPatch,

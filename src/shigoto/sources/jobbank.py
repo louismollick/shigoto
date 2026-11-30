@@ -79,6 +79,7 @@ class JobBankSource:
         succeeded = True
         for term in self.terms:
             seen: set[str] = set()
+            previous: list[str] = []
             total = 0
             failures = 0
             for page in range(1, SEARCH_MAX_PAGES + 1):
@@ -90,15 +91,21 @@ class JobBankSource:
                     log.exception("jobbank search %r page %d failed", term, page)
                     succeeded = False
                     failures += 1
+                    previous = []  # compare only consecutive pages
                     if failures >= 2 or (total and page * SEARCH_PAGE_SIZE >= total):
                         break
                     continue
                 failures = 0
-                fresh = [job for job in jobs if job.source_id not in seen]
-                if jobs and not fresh:
+                # Postings with the same date come back in a different order on every request, so
+                # pages overlap and some hold only seen postings (pages 10-12 of 'molecular biology',
+                # Nov 2026). Only a page identical to the last one means the server is stuck.
+                ids = [job.source_id for job in jobs]
+                if ids and ids == previous:
                     succeeded = False
                     log.warning("jobbank search %r page %d repeated, stopping", term, page)
                     break
+                previous = ids
+                fresh = [job for job in jobs if job.source_id not in seen]
                 log.info("jobbank search %r page %d: %d of %d entries", term, page, len(jobs), total)
                 for job in fresh:
                     seen.add(job.source_id)

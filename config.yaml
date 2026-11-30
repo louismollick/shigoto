@@ -74,7 +74,7 @@ too_far_locations: [Guelph, Cambridge, Kitchener, Waterloo, Barrie, St. Catharin
                     Grimsby, Nanaimo, Duncan, Sechelt, Gibsons, Squamish, Salt Spring Island, Chilliwack,
                     Alliston, Innisfil, Shelburne, Renfrew, Fergus, Elora, Prescott]
 
-# Recency widens after a missed/failed pass. Missing checkpoints trigger a full sweep.
+# Recency widens after a missed/failed pass. A first pass is a full sweep.
 # LinkedIn rotates focused OR groups, one group across all cities per run, 90s apart; the first
 # city rotates too. LinkedIn uses SHIGOTO_PROXY when set; ZipRecruiter needs SHIGOTO_PROXY
 # and SHIGOTO_BYPARR_URL to get past Cloudflare.

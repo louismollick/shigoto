@@ -117,15 +117,22 @@ class JobSpySource:
                 now = datetime.fromisoformat(started)
                 checkpoint = self.store.get_meta(f"{key}:last_success")
                 last_full = self.store.get_meta(f"{key}:last_full_sweep")
-                full_sweep = checkpoint is None or (self.site.full_sweep_days is not None and (
-                    last_full is None or now - datetime.fromisoformat(last_full)
-                    >= timedelta(days=self.site.full_sweep_days)))
+                # Only the first pass forces a full sweep; a group that never completes one waits weekly.
+                full_sweep = (checkpoint is None and last_full is None) or (
+                    self.site.full_sweep_days is not None and (
+                        last_full is None or now - datetime.fromisoformat(last_full)
+                        >= timedelta(days=self.site.full_sweep_days)))
                 hours_old = None if full_sweep else max(
                     self.site.hours_old,
                     math.ceil((now - datetime.fromisoformat(checkpoint or now.isoformat())).total_seconds() / 3600) + 2,
                 )
                 results_wanted = (self.site.full_sweep_results_wanted if full_sweep
                                   else self.site.results_wanted)
+                if full_sweep:
+                    # A deep sweep counts once tried, even if it stops early: LinkedIn's 300-result
+                    # sweep always hits the rate limit, so retrying it every run blocked the normal
+                    # passes (two groups had no complete pass for 6-11 days, Nov 2026).
+                    self.store.set_meta(f"{key}:last_full_sweep", started)
                 complete = True
                 for city in cities:
                     for query in group_queries:
@@ -188,11 +195,8 @@ class JobSpySource:
                                 return
                         yield from found.values()
                         time.sleep(self.site.delay_seconds)
-                if not complete:
-                    continue
-                self.store.set_meta(f"{key}:last_success", started)
-                if full_sweep:
-                    self.store.set_meta(f"{key}:last_full_sweep", started)
+                if complete:
+                    self.store.set_meta(f"{key}:last_success", started)
         finally:
             jobspy_logger.removeHandler(detector)
 
