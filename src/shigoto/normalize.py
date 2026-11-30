@@ -62,6 +62,32 @@ def title_matches(title: str, keywords: list[str]) -> bool:
     )
 
 
+# Bare bench titles ("Technologist", "Technician II") are too vague for title_keywords: Codex rejected
+# nearly every bare technologist. They pass when the description reads like lab/QA bench work, which
+# caught Sanofi's QC micro "Technologist" (Nov 2026 audit). Over 60 days of title-rejected postings
+# it let in 4, 3 of them fits. Board sources pre-filter titles before fetching descriptions, and
+# LinkedIn search results have none, so in practice this applies to Indeed listings.
+_BENCH_TITLE = re.compile(r"\b(technologists?|technicians?|tech)\b")
+# Bench work only: compliance words every plant job carries (GMP, HACCP, food safety) don't count.
+_BENCH_TERMS = [re.compile(t) for t in (
+    r"microbiolog", r"aseptic", r"\bplating\b", r"\bcolon(y|ies)\b", r"media prep", r"autoclav", r"\blims\b",
+    r"\blaborator(y|ies)\b", r"sterility", r"environmental monitoring", r"\bpathogens?\b", r"titration",
+    r"sample prep",
+)]
+BENCH_MIN_TERMS = 4
+
+
+def title_relevant(title: str, description: str, keywords: list[str]) -> bool:
+    """True if the title has a keyword, or is a bare bench title whose description names at least
+    BENCH_MIN_TERMS different lab terms."""
+    if title_matches(title, keywords):
+        return True
+    if not _BENCH_TITLE.search(fold(title)):
+        return False
+    folded = fold(description)
+    return sum(bool(term.search(folded)) for term in _BENCH_TERMS) >= BENCH_MIN_TERMS
+
+
 def title_excluded(title: str, exclude: list[str], exceptions: Mapping[str, list[str]] | None = None) -> bool:
     """True if the title contains an excluded keyword whose own exceptions don't also match."""
     exceptions = exceptions or {}
@@ -113,7 +139,7 @@ def rejection_reason(job: Job, title_keywords: list[str], exclude_title_keywords
     """Explain a rejection after normalize() has cleaned fields and assigned the city."""
     if not job.city or too_far(job.location, too_far_locations or []):
         return "location"
-    if not job.title or not title_matches(job.title, title_keywords):
+    if not job.title or not title_relevant(job.title, job.description, title_keywords):
         return "title"
     if title_excluded(job.title, exclude_title_keywords, exclude_title_exceptions):
         return "excluded_title"

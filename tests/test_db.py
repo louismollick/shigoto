@@ -352,6 +352,15 @@ def config_for(path: Path) -> Config:
     return Config(search_terms=[], cities=[City(name="Toronto", jobspy_location="Toronto")],
                   title_keywords=["QA"], sheet=SheetConfig(), db_path=path)
 
+def test_bench_title_with_lab_description_stays_visible(tmp_path: Path) -> None:
+    store = Store(tmp_path / "t.db")
+    lab = "Microbiology testing with aseptic technique; record colonies in LIMS in the laboratory."
+    store.upsert(job(source_id="lab", title="Technologist", description=lab), "t1")
+    store.upsert(job(source_id="plain", title="Technologist", company="Other", description="Shop floor work."), "t1")
+    assert store.reevaluate_exclusions(config_for(tmp_path / "t.db"), "t2") == 1
+    assert [j.description for j in store.visible_jobs()] == [lab]
+
+
 @pytest.mark.parametrize("change", ["city", "far", "title", "exclude"])
 def test_exclusions_toggle_without_changing_job_history(tmp_path: Path, change: str) -> None:
     store = Store(tmp_path / "t.db")

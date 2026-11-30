@@ -129,6 +129,8 @@ descriptions:
 # This is the main relevance filter: Indeed and Workday also match descriptions, so "food safety"
 # otherwise pulls in every line cook with a food-handler certificate. Bare environmental, scientist,
 # technologist, sanitation and regulatory titles were dropped: Codex rejected nearly all of them.
+# Bare technologist/technician titles still pass when the description reads like lab bench work
+# (normalize.title_relevant).
 title_keywords: [microbiolog*, laborator*, lab, quality, QA, QC, FSQA, HACCP, food safety, food scien*,
                  food technolog*, food quality, food testing, molecular, environmental monitoring, analytical,
                  research*, chemist*, biochem*, biolog*, biotech*, sample, samples, HPLC, assay*,
@@ -136,7 +138,10 @@ title_keywords: [microbiolog*, laborator*, lab, quality, QA, QC, FSQA, HACCP, fo
                  in vivo, OOS, GC, GCMS*, LCMS*, ICP*, spectro*, chromatograph*, SQF,
                  analyst*, assurance, sterility, QMS, testing, GMP, bioanalytic*, chemical technologist*,
                  food inspector*, food inspection, preparation technician, diet technician,
-                 baking technolog*, beverage technolog*, regulatory affairs coordinator, sanitation facilities coordinator]
+                 baking technolog*, beverage technolog*, regulatory affairs coordinator, sanitation facilities coordinator,
+                 # Nov 2026 audit: Certified Group "Micro Tech", Cargill "FSQR Technician" and a ministry
+                 # "Bioassay Technologist" were open fits dropped on title.
+                 micro tech*, FSQR, FSQ, bioassay*]
 
 # Then dropped if the title contains any of these (same matching rules). Seniority and part-time
 # titles are never a fit for her. The rest never scored 55+ across ~2,000 AI reviews (Oct 2026).
@@ -205,6 +210,8 @@ boards:
     - {name: Agilent Technologies, url: "https://agilent.wd5.myworkdayjobs.com/Agilent_Careers"}
     - {name: AstraZeneca, url: "https://astrazeneca.wd3.myworkdayjobs.com/Careers"}
     - {name: Ardent Mills, url: "https://ardentmills.wd5.myworkdayjobs.com/Ardent_Mills_LLC"}
+    # 2026-11-29: P&G doesn't syndicate to Indeed; its Brantford QA Technician appeared only here.
+    - {name: Procter & Gamble, url: "https://pg.wd5.myworkdayjobs.com/1000"}
   greenhouse:
     - {name: HelloFresh, slug: hellofresh}
     - {name: AbCellera, slug: abcellera}
