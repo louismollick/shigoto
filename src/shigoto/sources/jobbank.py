@@ -91,6 +91,7 @@ class JobBankSource:
                     log.exception("jobbank search %r page %d failed", term, page)
                     succeeded = False
                     failures += 1
+                    previous = []  # compare only consecutive pages
                     if failures >= 2 or (total and page * SEARCH_PAGE_SIZE >= total):
                         break
                     continue

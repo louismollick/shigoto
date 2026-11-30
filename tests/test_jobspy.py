@@ -314,6 +314,32 @@ def test_proxied_linkedin_waits_out_rate_limits(store: Store, monkeypatch: pytes
         assert adapter.incomplete
 
 
+def test_rate_limited_full_sweep_is_not_retried_next_run(store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
+    previous = "2026-10-01T12:00:00+00:00"
+    store.set_meta("jobspy:linkedin:last_success", previous)
+    store.set_meta("jobspy:linkedin:last_full_sweep", previous)
+    wanted: list[object] = []
+
+    def scrape(**kwargs: object) -> pd.DataFrame:
+        wanted.append(kwargs["results_wanted"])
+        logging.getLogger("jobspy.linkedin").error("LinkedIn response status code 429")
+        return pd.DataFrame()
+
+    monkeypatch.setenv("SHIGOTO_PROXY", "http://u:p@proxy:823")
+    monkeypatch.setattr("shigoto.sources.jobspy_source.scrape_jobs", scrape)
+    monkeypatch.setattr("shigoto.sources.jobspy_source.time.sleep", lambda _: None)
+    monkeypatch.setattr("shigoto.sources.jobspy_source.now_iso", lambda: "2026-10-13T12:00:00+00:00")
+    site = JobSpySite(site="linkedin", use_proxy=True, results_wanted=50, full_sweep_days=7,
+                      full_sweep_results_wanted=300, delay_seconds=0)
+    adapter = source(store, site)
+    list(adapter.fetch())  # every attempt is rate limited, so the source stops early
+    assert adapter.incomplete and wanted == [300] * _ATTEMPTS
+    assert store.get_meta("jobspy:linkedin:last_success") == previous
+    wanted.clear()
+    list(adapter.fetch())
+    assert wanted[0] == 50
+
+
 def test_zip_recruiter_keeps_partial_rows_across_attempts(store: Store, monkeypatch: pytest.MonkeyPatch,
                                                           zip_clearance: object) -> None:
     calls = 0

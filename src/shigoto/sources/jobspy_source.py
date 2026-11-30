@@ -126,6 +126,11 @@ class JobSpySource:
                 )
                 results_wanted = (self.site.full_sweep_results_wanted if full_sweep
                                   else self.site.results_wanted)
+                if full_sweep:
+                    # A deep sweep counts once tried, even if it stops early: LinkedIn's 300-result
+                    # sweep always hits the rate limit, so retrying it every run blocked the normal
+                    # passes (two groups had no complete pass for 6-11 days, Nov 2026).
+                    self.store.set_meta(f"{key}:last_full_sweep", started)
                 complete = True
                 for city in cities:
                     for query in group_queries:
@@ -188,11 +193,6 @@ class JobSpySource:
                                 return
                         yield from found.values()
                         time.sleep(self.site.delay_seconds)
-                # A deep sweep counts once tried, even if incomplete: LinkedIn's 300-result sweep
-                # always hits the rate limit, so retrying it every run blocked the normal passes
-                # (two groups had no complete pass for 6-11 days, Nov 2026). Its partial rows are kept.
-                if full_sweep:
-                    self.store.set_meta(f"{key}:last_full_sweep", started)
                 if complete:
                     self.store.set_meta(f"{key}:last_success", started)
         finally:
