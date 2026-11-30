@@ -338,6 +338,11 @@ def test_rate_limited_full_sweep_is_not_retried_next_run(store: Store, monkeypat
     wanted.clear()
     list(adapter.fetch())
     assert wanted[0] == 50
+    # A group that never completed a pass doesn't retry the deep sweep either.
+    store.conn.execute("DELETE FROM meta WHERE key='jobspy:linkedin:last_success'")
+    wanted.clear()
+    list(adapter.fetch())
+    assert wanted[0] == 50
 
 
 def test_zip_recruiter_keeps_partial_rows_across_attempts(store: Store, monkeypatch: pytest.MonkeyPatch,

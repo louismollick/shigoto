@@ -117,9 +117,11 @@ class JobSpySource:
                 now = datetime.fromisoformat(started)
                 checkpoint = self.store.get_meta(f"{key}:last_success")
                 last_full = self.store.get_meta(f"{key}:last_full_sweep")
-                full_sweep = checkpoint is None or (self.site.full_sweep_days is not None and (
-                    last_full is None or now - datetime.fromisoformat(last_full)
-                    >= timedelta(days=self.site.full_sweep_days)))
+                # Only the first pass forces a full sweep; a group that never completes one waits weekly.
+                full_sweep = (checkpoint is None and last_full is None) or (
+                    self.site.full_sweep_days is not None and (
+                        last_full is None or now - datetime.fromisoformat(last_full)
+                        >= timedelta(days=self.site.full_sweep_days)))
                 hours_old = None if full_sweep else max(
                     self.site.hours_old,
                     math.ceil((now - datetime.fromisoformat(checkpoint or now.isoformat())).total_seconds() / 3600) + 2,
