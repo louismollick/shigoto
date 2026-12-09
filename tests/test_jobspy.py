@@ -163,7 +163,7 @@ def test_recall_config_and_zip_source_id() -> None:
     linkedin = next(s for s in config.jobspy if s.site == "linkedin")
     assert linkedin.query_groups is not None and len(linkedin.query_groups) == 3 and linkedin.rotate_groups
     zip_site = next(s for s in config.jobspy if s.site == "zip_recruiter")
-    assert zip_site.enabled and zip_site.query_groups is None
+    assert not zip_site.enabled and zip_site.query_groups is None  # login wall since Nov 30 2026
     assert zip_site.results_wanted == zip_site.full_sweep_results_wanted == 20
     glassdoor = next(s for s in config.jobspy if s.site == "glassdoor")
     assert not glassdoor.enabled and glassdoor.query_groups is None
@@ -175,9 +175,9 @@ def test_recall_config_and_zip_source_id() -> None:
     assert first and again and first.source == "zip_recruiter" and first.source_id == again.source_id == "zr-stable"
 
 
-def test_enabled_zip_recruiter_is_registered(store: Store) -> None:
+def test_disabled_zip_recruiter_is_not_registered(store: Store) -> None:
     config = load_config(Path("config.yaml"))
-    assert "zip_recruiter" in {s.name for s in build_sources(config, CityMatcher(config.cities), store)}
+    assert "zip_recruiter" not in {s.name for s in build_sources(config, CityMatcher(config.cities), store)}
 
 
 def test_later_city_failure_keeps_checkpoint_but_spends_full_sweep(store: Store,
