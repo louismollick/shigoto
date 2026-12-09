@@ -103,8 +103,10 @@ jobspy:
     full_sweep_results_wanted: 300
     hours_old: 72
     delay_seconds: 90
+  # Off since Nov 30 2026: ZipRecruiter redirects every logged-out search to its login page.
   # Small per-term caps limit pagination; delays between searches reduce blocking risk.
   - site: zip_recruiter
+    enabled: false
     results_wanted: 20
     full_sweep_results_wanted: 20
     hours_old: 168
