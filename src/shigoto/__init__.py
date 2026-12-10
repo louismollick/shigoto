@@ -1,4 +1,4 @@
-"""shigoto: job aggregation -> SQLite -> Google Sheets -> Codex review.
+"""shigoto: job aggregation -> SQLite -> Google Sheets -> Claude review.
 
 CLI:
   shigoto run [--no-sheet] [--only linkedin,indeed,...]   one run, then exit

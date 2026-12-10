@@ -6,11 +6,11 @@ liveness_max_per_tick: 10  # more closure checks every tick_minutes between runs
 tick_minutes: 10
 max_posting_age_days: 180  # hide older dated postings; keep undated jobs; null disables the limit
 
-# Runs after a successful Sheet sync. Authenticate Codex once in its persistent CODEX_HOME.
+# Runs after a successful Sheet sync. Needs CLAUDE_CODE_OAUTH_TOKEN from `claude setup-token`.
 review:
   enabled: true
   max_per_run: 120
-  model: gpt-6.1-sol
+  model: claude-sonnet-5-5
   reasoning_effort: low
   timeout_seconds: 180
 

@@ -1,8 +1,8 @@
-"""Codex judges job fit; Python selects, validates, stores and publishes reviews.
+"""Claude judges job fit; Python selects, validates, stores and publishes reviews.
 
 The sheet is read in full without changing its controls. Cached judgments are
 keyed by all supplied job inputs and the prompt/model version, not row numbers.
-Jobs Python can already reject skip Codex and publish through the same path.
+Jobs Python can already reject skip Claude and publish through the same path.
 """
 
 from __future__ import annotations
@@ -49,8 +49,8 @@ _SALARY_SHORTHAND = re.compile(r"\d\s*k\b", re.IGNORECASE)  # "$60k" would read 
 _SALARY_CURRENCY = re.compile(r"CAD|USD|\$")
 _SALARY_HOURLY = re.compile(r"\b(?:hourly|hour|hr)\b", re.IGNORECASE)
 _SALARY_ANNUAL = re.compile(r"\b(?:yearly|annually|annual|year|yr)\b", re.IGNORECASE)
-# Wording that leaves pay open. Codex's negotiable flag only counts next to one of these, and a job
-# with one always goes to Codex. A loose match only costs a review, so it errs towards matching.
+# Wording that leaves pay open. Claude's negotiable flag only counts next to one of these, and a job
+# with one always goes to Claude. A loose match only costs a review, so it errs towards matching.
 _NEGOTIABLE = re.compile(
     r"(?<!non-)(?<!non )(?<!not )negotiable|negotiated|commensurate"
     r"|(?:depend\w*\s+(?:on|upon)|based\s+(?:on|upon)|according\s+to)\b[^.\n]{0,80}\b(?:experience|qualifications?|skills)"
@@ -131,7 +131,7 @@ class Failure(StrictModel):
 
 class ReviewReport(BaseModel):
     reviewed: int = 0  # every published result, including skipped
-    skipped: int = 0  # published without a Codex call
+    skipped: int = 0  # published without a Claude call
     recommend: int = 0
     maybe: int = 0
     reject: int = 0
@@ -161,7 +161,7 @@ class ReviewJob:
         return not description or description.endswith("[truncated]")
 
 
-class CodexUnavailable(RuntimeError):
+class ReviewerUnavailable(RuntimeError):
     """Stop further calls this run on login, usage, process or timeout failures."""
 
 
@@ -269,7 +269,7 @@ def needs_review(store: Store, job: ReviewJob, policy: str) -> bool:
             return True
     except ValueError:
         return True
-    # The first Codex run re-reviews legacy scores once. Prompt/model changes reset
+    # Legacy scores are re-reviewed once. Prompt/model changes reset
     # that version without a future cutoff that repeatedly selects the same rows.
     # A result written before this content doesn't count: a run can die between the Sheet and SQLite.
     return store.conn.execute(
@@ -281,7 +281,7 @@ def needs_review(store: Store, job: ReviewJob, policy: str) -> bool:
 def annual_maximum(pay: Pay) -> float | None:
     """Maximum pay per year, or None when it can't be trusted.
 
-    USD counts as CAD: only ZipRecruiter reports it, on Canadian postings, and Codex can repeat it.
+    USD counts as CAD: only ZipRecruiter reports it, on Canadian postings, and the model can repeat it.
     Hourly pay is annualized even when full_time is false: blank job types make the model report
     false, and part-time/casual roles are already hard blockers. An unknown unit under $200 can only
     be an hourly rate.
@@ -296,7 +296,7 @@ def annual_maximum(pay: Pay) -> float | None:
 
 
 def salary_pay(salary: str) -> Pay | None:
-    """Explicit hourly or annual pay in the Salary field. Other periods stay with Codex."""
+    """Explicit hourly or annual pay in the Salary field. Other periods stay with Claude."""
     hourly, annual = bool(_SALARY_HOURLY.search(salary)), bool(_SALARY_ANNUAL.search(salary))
     amounts = [float(amount.replace(",", "")) for amount in _SALARY_AMOUNT.findall(salary)]
     if not amounts or hourly == annual or not _SALARY_CURRENCY.search(salary) or _SALARY_SHORTHAND.search(salary):
@@ -310,7 +310,7 @@ def pay_is_open(job: ReviewJob) -> bool:
 
 
 def rule_judgment(job: ReviewJob) -> Judgment | None:
-    """The Reject Python already knows without a Codex call, or None if Codex must judge the job."""
+    """The Reject Python already knows without a Claude call, or None if Claude must judge the job."""
     pay = salary_pay(job.values["Salary"])
     annual = annual_maximum(pay) if pay else None
     if pay and annual is not None and annual < NEAR_FLOOR and not pay_is_open(job):
@@ -333,7 +333,7 @@ POSTING_FIELDS = ["Title", "Company", "Location", "Salary", "Type", "Description
 def twin_judgment(store: Store, job: ReviewJob, group: list[ReviewJob], policy: str,
                   fingerprints: dict[str, str]) -> Judgment | None:
     """A current judgment of an identical posting in the group, reused standalone so a repost
-    costs no Codex call. None when no group member has the same fields and a current result.
+    costs no Claude call. None when no group member has the same fields and a current result.
     Only a twin judged as its own canonical counts: a duplicate's score can lean on its canonical's
     pay wording, which a standalone copy wouldn't see."""
     posting = [job.values.get(name, "") for name in POSTING_FIELDS]
@@ -355,51 +355,51 @@ def twin_judgment(store: Store, job: ReviewJob, group: list[ReviewJob], policy: 
     return None
 
 
-def run_codex(focus: ReviewJob, group: list[ReviewJob], config: ReviewConfig) -> Judgment:
-    """A fresh, tool-free CLI invocation using a dedicated saved ChatGPT login."""
+def run_claude(focus: ReviewJob, group: list[ReviewJob], config: ReviewConfig) -> Judgment:
+    """A fresh, tool-free `claude -p` call on the Claude subscription token, never an API key.
+
+    The prompt is the system prompt and the job data arrives on stdin. Only PATH, CA settings and
+    CLAUDE_CODE_OAUTH_TOKEN are inherited: no API keys, proxies, Sheets credentials or T3 config.
+    """
+    token = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip()
+    if not token:
+        raise ReviewerUnavailable("CLAUDE_CODE_OAUTH_TOKEN is not set; create one with `claude setup-token`")
+    data = json.dumps({"focus_job_id": focus.job_id, "jobs": [job_input(job) for job in group]}, ensure_ascii=False)
     with TemporaryDirectory(prefix="shigoto-review-") as directory:
-        work = Path(directory)
-        schema, output = work / "schema.json", work / "result.json"
-        schema.write_text(json.dumps(Judgment.model_json_schema()))
-        prompt = PROMPT + "\n\nJOB DATA\n" + json.dumps({
-            "focus_job_id": focus.job_id, "jobs": [job_input(job) for job in group],
-        }, ensure_ascii=False)
         env = {name: value for name, value in os.environ.items()
-               if name in {"PATH", "SSL_CERT_FILE", "SSL_CERT_DIR", "CODEX_CA_CERTIFICATE"}}
-        # No Sheets credentials, provider overrides or T3 MCP injection are inherited.
-        env.update(HOME=directory, CODEX_HOME=str(config.codex_home.resolve()))
-        command = [config.codex_bin, "exec", "--ignore-user-config", "--ephemeral", "--skip-git-repo-check",
-                   "--sandbox", "read-only", "--output-schema", str(schema), "-o", str(output),
-                   "--model", config.model]
-        overrides = ["forced_login_method=\"chatgpt\"", "cli_auth_credentials_store=\"file\"",
-                     "approval_policy=\"never\"", "features.shell_tool=false", "features.unified_exec=false",
-                     "features.apps=false", "agents.enabled=false", "web_search=\"disabled\"",
-                     "project_doc_max_bytes=0", f"model_reasoning_effort=\"{config.reasoning_effort}\""]
-        for override in overrides:
-            command.extend(["-c", override])
-        command.append("-")
+               if name in {"PATH", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS"}}
+        env.update(HOME=directory, CLAUDE_CODE_OAUTH_TOKEN=token)
+        command = [config.claude_bin, "-p", "--model", config.model, "--effort", config.reasoning_effort,
+                   "--system-prompt", PROMPT, "--json-schema", json.dumps(Judgment.model_json_schema()),
+                   "--output-format", "json", "--tools", "", "--strict-mcp-config", "--setting-sources", "",
+                   "--disable-slash-commands", "--no-session-persistence"]
         try:
-            completed = subprocess.run(command, input=prompt, text=True, cwd=work, env=env,
-                                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                                       timeout=config.timeout_seconds, check=False)
+            completed = subprocess.run(command, input="JOB DATA\n" + data, text=True, cwd=directory, env=env,
+                                       capture_output=True, timeout=config.timeout_seconds, check=False)
         except (OSError, subprocess.TimeoutExpired) as error:
-            raise CodexUnavailable(str(error)) from error
-        if completed.returncode:
-            raise CodexUnavailable(f"Codex exited {completed.returncode}: {completed.stderr.strip()}")
-        if not output.exists():
-            raise ValueError("Codex produced no structured review")
-        return Judgment.model_validate_json(output.read_text())
+            raise ReviewerUnavailable(str(error)) from error
+    try:
+        output = json.loads(completed.stdout)
+    except json.JSONDecodeError:
+        output = None
+    # Login, usage-limit and API errors come back as is_error with the reason in `result`.
+    if completed.returncode or not isinstance(output, dict) or output.get("is_error"):
+        reason = output.get("result") if isinstance(output, dict) else None
+        raise ReviewerUnavailable(f"Claude exited {completed.returncode}: {reason or completed.stderr.strip()}")
+    if output.get("structured_output") is None:
+        raise ValueError("Claude produced no structured review")
+    return Judgment.model_validate_json(json.dumps(output["structured_output"]))
 
 
 def validate_references(result: Judgment, focus: ReviewJob, group: list[ReviewJob]) -> None:
     ids = {job.job_id for job in group}
     duplicates = result.duplicate_job_ids
     if result.canonical_job_id not in ids or not set(duplicates) <= ids:
-        raise ValueError("Codex referenced an unknown Job ID")
+        raise ValueError("Claude referenced an unknown Job ID")
     if result.canonical_job_id in duplicates or len(duplicates) != len(set(duplicates)):
         raise ValueError("Invalid duplicate references")
     if focus.job_id not in {result.canonical_job_id, *duplicates}:
-        raise ValueError("Codex did not review the requested Job ID")
+        raise ValueError("Claude did not review the requested Job ID")
 
 
 def finalize(result: Judgment, target: ReviewJob, canonical: ReviewJob) -> AIFields:
@@ -411,7 +411,7 @@ def finalize(result: Judgment, target: ReviewJob, canonical: ReviewJob) -> AIFie
     notes = result.notes.strip()
     details: list[str] = []
     if not notes:
-        raise ValueError("Codex notes are blank")
+        raise ValueError("Claude notes are blank")
     if annual_max is not None and annual_max < PAY_FLOOR:
         near = annual_max >= NEAR_FLOOR
         score = min(score, 74 if negotiable or near else 54)
@@ -484,7 +484,7 @@ def write_fields(ws: ReviewSheet, job: ReviewJob, fields: AIFields) -> None:
 
 def review_rows(store: Store, ws: gspread.Worksheet, config: ReviewConfig, *, dry_run: bool = False,
                 job_id: str | None = None, limit: int | None = None,
-                judge: Callable[[ReviewJob, list[ReviewJob], ReviewConfig], Judgment] = run_codex) -> ReviewReport:
+                judge: Callable[[ReviewJob, list[ReviewJob], ReviewConfig], Judgment] = run_claude) -> ReviewReport:
     """Prepare all judgments before publishing each selected row with its own call."""
     if store.sheet_rebuild_pending():
         raise RuntimeError("Finish the interrupted Sheet sync before reviewing jobs")
@@ -555,7 +555,7 @@ def review_rows(store: Store, ws: gspread.Worksheet, config: ReviewConfig, *, dr
                     if target_id not in selected_ids and existing and existing["result"] == result.model_dump_json():
                         continue
                     save_result(store, target, fingerprints[target_id], policy, result, fields)
-        except CodexUnavailable as error:
+        except ReviewerUnavailable as error:
             report.failures.append(Failure(job_id=job.job_id, error=str(error)))
             break  # Authentication/usage failures must not burn more calls.
         except (ValueError, ValidationError) as error:
