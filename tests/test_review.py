@@ -16,8 +16,8 @@ from shigoto.config import ReviewConfig
 from shigoto.db import Store
 from shigoto.models import Job
 from shigoto.review import (
-    Blocker, CodexUnavailable, Judgment, Pay, ReviewJob, ReviewReport, ReviewSheet, WITHHELD,
-    annual_maximum, finalize, needs_review, policy_hash, read_jobs, review_rows, rule_judgment, run_codex,
+    PROMPT, Blocker, Judgment, Pay, ReviewerUnavailable, ReviewJob, ReviewReport, ReviewSheet, WITHHELD,
+    annual_maximum, finalize, needs_review, policy_hash, read_jobs, review_rows, rule_judgment, run_claude,
     salary_pay, timestamp,
 )
 from shigoto.sheets import AI_COLUMNS
@@ -87,7 +87,7 @@ class Worksheet:
 
 
 def run(store: Store, sheet: Worksheet, config: ReviewConfig | None = None, *, dry_run: bool = False,
-        judge: Callable[[ReviewJob, list[ReviewJob], ReviewConfig], Judgment] = run_codex) -> ReviewReport:
+        judge: Callable[[ReviewJob, list[ReviewJob], ReviewConfig], Judgment] = run_claude) -> ReviewReport:
     return review_rows(store, cast(gspread.Worksheet, sheet), config or ReviewConfig(), dry_run=dry_run, judge=judge)
 
 
@@ -395,14 +395,14 @@ def test_transient_write_retry_keeps_notes(tmp_path: Path) -> None:
     assert report.reviewed == 1 and sheet.writes[0] == sheet.writes[1]
 
 
-def test_codex_unavailable_stops_calls_but_publishes_prior_results(tmp_path: Path) -> None:
+def test_reviewer_unavailable_stops_calls_but_publishes_prior_results(tmp_path: Path) -> None:
     sheet = Worksheet([record(name, Description=f"Opening {name}.") for name in ("three", "two", "one")])
     calls: list[str] = []
 
     def judge(job: ReviewJob, group: list[ReviewJob], config: ReviewConfig) -> Judgment:
         calls.append(job.job_id)
         if job.job_id == "two":
-            raise CodexUnavailable("usage limit reached")
+            raise ReviewerUnavailable("usage limit reached")
         return judgment(job.job_id)
 
     report = run(Store(tmp_path / "t.db"), sheet, judge=judge)
@@ -429,44 +429,51 @@ def test_interrupted_sheet_rebuild_blocks_review(tmp_path: Path) -> None:
         run(store, Worksheet([record()]))
 
 
-def test_codex_process_uses_stdin_schema_chatgpt_and_no_inherited_credentials(tmp_path: Path,
-                                                                           monkeypatch: pytest.MonkeyPatch) -> None:
+LEAKS = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "HTTPS_PROXY", "SHIGOTO_PROXY",
+         "GOOGLE_APPLICATION_CREDENTIALS", "T3_ACP_MCP_NODE"]
+
+
+def test_claude_process_uses_subscription_token_schema_and_no_inherited_credentials(
+        monkeypatch: pytest.MonkeyPatch) -> None:
     _, [job] = read_jobs(Worksheet([record()]).rows, ReviewReport())
-    for name in ["OPENAI_API_KEY", "CODEX_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "T3_ACP_MCP_NODE"]:
+    for name in LEAKS:
         monkeypatch.setenv(name, "must-not-inherit")
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "subscription-token")
 
     def execute(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         env = cast(dict[str, str], kwargs["env"])
-        assert not set(env) & {"OPENAI_API_KEY", "CODEX_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "T3_ACP_MCP_NODE"}
-        assert env["CODEX_HOME"] == str(tmp_path / "codex")
-        assert command[-1] == "-" and "--ignore-user-config" in command and "--ephemeral" in command
-        assert 'forced_login_method="chatgpt"' in command and "features.shell_tool=false" in command
-        assert "features.unified_exec=false" in command and "agents.enabled=false" in command
+        assert not set(env) & set(LEAKS) and env["CLAUDE_CODE_OAUTH_TOKEN"] == "subscription-token"
+        assert command[:2] == ["claude", "-p"] and "--bare" not in command
+        assert command[command.index("--tools") + 1] == "" and "--strict-mcp-config" in command
+        assert command[command.index("--setting-sources") + 1] == "" and "--no-session-persistence" in command
+        assert command[command.index("--system-prompt") + 1] == PROMPT
         assert job.values["Description"] in str(kwargs["input"])
-        schema_path = Path(command[command.index("--output-schema") + 1])
-        schema = json.loads(schema_path.read_text())
+        schema = json.loads(command[command.index("--json-schema") + 1])
         assert schema["additionalProperties"] is False and set(schema["required"]) == set(schema["properties"])
-        Path(command[command.index("-o") + 1]).write_text(judgment().model_dump_json())
-        return subprocess.CompletedProcess(command, 0, stderr="")
+        output = {"type": "result", "is_error": False, "structured_output": judgment().model_dump()}
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(output), stderr="")
 
     monkeypatch.setattr(subprocess, "run", execute)
-    assert run_codex(job, [job], ReviewConfig(codex_home=tmp_path / "codex")).base_score == 89
+    assert run_claude(job, [job], ReviewConfig()).base_score == 89
 
 
-@pytest.mark.parametrize("result", ["invalid", "absent", "exit", "timeout"])
-def test_codex_process_failures_never_become_judgments(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, result: str) -> None:
+@pytest.mark.parametrize("result", ["invalid", "absent", "error", "exit", "garbled", "timeout", "no_token"])
+def test_claude_process_failures_never_become_judgments(monkeypatch: pytest.MonkeyPatch, result: str) -> None:
     _, [job] = read_jobs(Worksheet([record()]).rows, ReviewReport())
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "" if result == "no_token" else "subscription-token")
 
     def execute(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         if result == "timeout":
             raise subprocess.TimeoutExpired(command, 1)
-        if result == "invalid":
-            Path(command[command.index("-o") + 1]).write_text('{"base_score": 999}')
-        return subprocess.CompletedProcess(command, 1 if result == "exit" else 0, stderr="needs login")
+        output = {"invalid": {"is_error": False, "structured_output": {"base_score": 999}},
+                  "absent": {"is_error": False}, "error": {"is_error": True, "result": "usage limit reached"},
+                  "exit": {"is_error": True, "result": "Not logged in"}}.get(result)
+        stdout = "not json" if result == "garbled" else json.dumps(output)
+        return subprocess.CompletedProcess(command, 1 if result == "exit" else 0, stdout=stdout, stderr="")
 
     monkeypatch.setattr(subprocess, "run", execute)
-    with pytest.raises((ValueError, CodexUnavailable)):
-        run_codex(job, [job], ReviewConfig(codex_home=tmp_path / "codex"))
+    with pytest.raises((ValueError, ReviewerUnavailable)):
+        run_claude(job, [job], ReviewConfig())
 
 
 def test_strict_result_rejects_extra_fields_and_string_scores() -> None:

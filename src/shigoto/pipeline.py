@@ -1,4 +1,4 @@
-"""One run: sources -> normalize -> SQLite -> enrich -> Sheet sync -> Codex review."""
+"""One run: sources -> normalize -> SQLite -> enrich -> Sheet sync -> Claude review."""
 
 from __future__ import annotations
 
