@@ -111,10 +111,12 @@ Both providers run their official CLI in a temporary home and working directory 
 `codex exec` (Docker pins `CODEX_VERSION`) runs on a saved ChatGPT login in `CODEX_HOME`, `/data/codex` in Docker and `data/codex` locally. It forces ChatGPT login and never falls back to API billing. Log in once per install, as the user that runs Shigoto, with the `/data` volume mounted:
 
 ```bash
-docker compose exec shigoto codex login --device-auth   # open the link, enter the code
+docker compose exec shigoto sh -c 'mkdir -p "$CODEX_HOME" && codex login --device-auth'   # open the link, enter the code
 docker compose exec shigoto codex login status
-CODEX_HOME="$PWD/data/codex" codex login --device-auth   # local development
+mkdir -p data/codex && CODEX_HOME="$PWD/data/codex" codex login --device-auth   # local development
 ```
+
+Codex refuses to start when `CODEX_HOME` doesn't exist, and a mounted `/data` hides the image's copy, hence the `mkdir`.
 
 Don't mount your normal `~/.codex`: each install keeps its own login. A lost or revoked login fails reviews until the next device login; pending jobs wait in the queue.
 
