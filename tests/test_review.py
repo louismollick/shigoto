@@ -17,7 +17,7 @@ from shigoto.db import Store
 from shigoto.models import Job
 from shigoto.review import (
     PROMPT, Blocker, Judgment, Pay, ReviewerUnavailable, ReviewJob, ReviewReport, ReviewSheet, WITHHELD,
-    annual_maximum, finalize, needs_review, policy_hash, read_jobs, review_rows, rule_judgment, run_claude,
+    annual_maximum, finalize, needs_review, policy_hash, read_jobs, review_rows, rule_judgment, run_claude, run_codex,
     salary_pay, timestamp,
 )
 from shigoto.sheets import AI_COLUMNS
@@ -87,7 +87,7 @@ class Worksheet:
 
 
 def run(store: Store, sheet: Worksheet, config: ReviewConfig | None = None, *, dry_run: bool = False,
-        judge: Callable[[ReviewJob, list[ReviewJob], ReviewConfig], Judgment] = run_claude) -> ReviewReport:
+        judge: Callable[[ReviewJob, list[ReviewJob], ReviewConfig], Judgment] = run_codex) -> ReviewReport:
     return review_rows(store, cast(gspread.Worksheet, sheet), config or ReviewConfig(), dry_run=dry_run, judge=judge)
 
 
@@ -474,6 +474,72 @@ def test_claude_process_failures_never_become_judgments(monkeypatch: pytest.Monk
     monkeypatch.setattr(subprocess, "run", execute)
     with pytest.raises((ValueError, ReviewerUnavailable)):
         run_claude(job, [job], ReviewConfig())
+
+
+def test_codex_process_uses_stdin_schema_chatgpt_and_no_inherited_credentials(tmp_path: Path,
+                                                                           monkeypatch: pytest.MonkeyPatch) -> None:
+    _, [job] = read_jobs(Worksheet([record()]).rows, ReviewReport())
+    leaks = [*LEAKS, "OPENAI_API_KEY", "CODEX_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"]
+    for name in leaks:
+        monkeypatch.setenv(name, "must-not-inherit")
+
+    def execute(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        env = cast(dict[str, str], kwargs["env"])
+        assert not set(env) & set(leaks) and env["CODEX_HOME"] == str(tmp_path / "codex")
+        assert command[:2] == ["codex", "exec"] and command[-1] == "-"
+        assert "--ignore-user-config" in command and "--ephemeral" in command
+        assert 'forced_login_method="chatgpt"' in command and "features.shell_tool=false" in command
+        assert "features.unified_exec=false" in command and "--no-subagents" in command
+        assert job.values["Description"] in str(kwargs["input"])
+        schema = json.loads(Path(command[command.index("--output-schema") + 1]).read_text())
+        assert schema["additionalProperties"] is False and set(schema["required"]) == set(schema["properties"])
+        Path(command[command.index("-o") + 1]).write_text(judgment().model_dump_json())
+        return subprocess.CompletedProcess(command, 0, stderr="")
+
+    monkeypatch.setattr(subprocess, "run", execute)
+    assert run_codex(job, [job], ReviewConfig(codex_home=tmp_path / "codex")).base_score == 89
+
+
+@pytest.mark.parametrize("result", ["invalid", "absent", "exit", "timeout"])
+def test_codex_process_failures_never_become_judgments(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                       result: str) -> None:
+    _, [job] = read_jobs(Worksheet([record()]).rows, ReviewReport())
+
+    def execute(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if result == "timeout":
+            raise subprocess.TimeoutExpired(command, 1)
+        if result == "invalid":
+            Path(command[command.index("-o") + 1]).write_text('{"base_score": 999}')
+        return subprocess.CompletedProcess(command, 1 if result == "exit" else 0, stderr="needs login")
+
+    monkeypatch.setattr(subprocess, "run", execute)
+    with pytest.raises((ValueError, ReviewerUnavailable)):
+        run_codex(job, [job], ReviewConfig(codex_home=tmp_path / "codex"))
+
+
+@pytest.mark.parametrize("provider", ["codex", "claude"])
+def test_review_runs_the_configured_provider(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str) -> None:
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "subscription-token")
+    commands: list[str] = []
+
+    def execute(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        commands.append(command[0])
+        if command[0] == "codex":
+            Path(command[command.index("-o") + 1]).write_text(judgment().model_dump_json())
+            return subprocess.CompletedProcess(command, 0, stderr="")
+        output = {"is_error": False, "structured_output": judgment().model_dump()}
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(output), stderr="")
+
+    monkeypatch.setattr(subprocess, "run", execute)
+    config = ReviewConfig.model_validate({"provider": provider, "codex_home": tmp_path / "codex"})
+    report = review_rows(Store(tmp_path / "t.db"), cast(gspread.Worksheet, Worksheet([record()])), config)
+    assert report.reviewed == 1 and commands == [provider]
+
+
+def test_codex_rejects_claude_only_effort() -> None:
+    with pytest.raises(ValueError):
+        ReviewConfig.model_validate({"provider": "codex", "reasoning_effort": "max"})
+    ReviewConfig.model_validate({"provider": "claude", "model": "claude-sonnet-5-5", "reasoning_effort": "max"})
 
 
 def test_strict_result_rejects_extra_fields_and_string_scores() -> None:
