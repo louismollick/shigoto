@@ -1,5 +1,5 @@
 """Typed app configuration, loaded from config.yaml plus env vars for secrets/paths:
-GOOGLE_APPLICATION_CREDENTIALS, SHIGOTO_SPREADSHEET_ID, SHIGOTO_DB, SHIGOTO_PROXY (see http.proxy_url),
+GOOGLE_APPLICATION_CREDENTIALS, SHIGOTO_SPREADSHEET_ID, SHIGOTO_DB, CODEX_HOME, SHIGOTO_PROXY (see http.proxy_url),
 and SHIGOTO_BYPARR_URL (see sources.cloudflare)."""
 
 from __future__ import annotations
@@ -86,14 +86,25 @@ class SheetConfig(BaseModel):
 
 
 class ReviewConfig(BaseModel):
-    """Claude judgments run `claude -p` on a Claude subscription token, never an API key."""
+    """Reviews run a subscription CLI, never an API key: `codex exec` on a saved ChatGPT login in
+    `codex_home`, or `claude -p` on CLAUDE_CODE_OAUTH_TOKEN. `model` and `reasoning_effort` belong
+    to the chosen provider."""
 
     enabled: bool = False
+    provider: Literal["codex", "claude"] = "codex"
     max_per_run: int = Field(default=120, ge=1)
-    model: str = "claude-sonnet-5-5"
+    model: str = "gpt-6.1-sol"
     reasoning_effort: Literal["low", "medium", "high", "xhigh", "max"] = "low"
     timeout_seconds: int = Field(default=180, ge=1)
+    codex_bin: str = "codex"
+    codex_home: Path = Path("data/codex")
     claude_bin: str = "claude"
+
+    @model_validator(mode="after")
+    def _check_effort(self) -> ReviewConfig:
+        if self.provider == "codex" and self.reasoning_effort == "max":
+            raise ValueError("Codex has no `max` reasoning effort; use xhigh")
+        return self
 
 
 class Config(BaseModel):
@@ -137,6 +148,7 @@ def load_config(path: Path) -> Config:
     config = Config.model_validate(raw)
     config.db_path = Path(os.environ.get("SHIGOTO_DB", str(config.db_path)))
     config.sheet.spreadsheet_id = os.environ.get("SHIGOTO_SPREADSHEET_ID", config.sheet.spreadsheet_id)
+    config.review.codex_home = Path(os.environ.get("CODEX_HOME", str(config.review.codex_home)))
     creds = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
     config.google_credentials = Path(creds) if creds else None
     return config
