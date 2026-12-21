@@ -35,25 +35,20 @@ from shigoto.config import Config, ReviewConfig
 from shigoto.db import Store
 from shigoto.normalize import norm_company, norm_title
 from shigoto.sheets import AI_COLUMNS, open_worksheet
+from shigoto.text import unverified_salary
 
 log = logging.getLogger(__name__)
 INPUT_COLUMNS = ["Job ID", "Title", "Company", "Location", "Salary", "Type", "Description", "Updated At", "Status"]
 PROMPT = files("shigoto").joinpath("review_prompt.md").read_text()
-POLICY_VERSION = "2"
+POLICY_VERSION = "3"
 PAY_FLOOR = 55000
 MIN_PLAUSIBLE_ANNUAL = 15000  # a smaller "annual" maximum is a mislabeled weekly or hourly figure
-NEAR_FLOOR = 0.95 * PAY_FLOOR  # close enough to negotiate up, treated like negotiable pay
+NEAR_FLOOR = 0.95 * PAY_FLOOR  # screen for open offers and unknown hours only
 WITHHELD = "Notes withheld: write blocked."
 SKIPPED = "Skipped AI review"
-_SALARY_AMOUNT = re.compile(r"\d[\d,]*(?:\.\d+)?")
-_SALARY_SHORTHAND = re.compile(r"\d\s*k\b", re.IGNORECASE)  # "$60k" would read as 60
-_SALARY_CURRENCY = re.compile(r"CAD|USD|\$")
-_SALARY_HOURLY = re.compile(r"\b(?:hourly|hour|hr)\b", re.IGNORECASE)
-_SALARY_ANNUAL = re.compile(r"\b(?:yearly|annually|annual|year|yr)\b", re.IGNORECASE)
-# Wording that leaves pay open. The model's negotiable flag only counts next to one of these, and a job
-# with one always goes to the model. A loose match only costs a review, so it errs towards matching.
+# Require corroborating language before accepting the model's negotiable flag.
 _NEGOTIABLE = re.compile(
-    r"(?<!non-)(?<!non )(?<!not )negotiable|negotiated|commensurate"
+    r"(?<!non-)(?<!non )(?<!not )negotiable|negotiated|open to negotiation|commensurate"
     r"|(?:depend\w*\s+(?:on|upon)|based\s+(?:on|upon)|according\s+to)\b[^.\n]{0,80}\b(?:experience|qualifications?|skills)"
     r"|starting\s+(?:at|from|wage|rate|salary|pay)|\bfrom\s+(?:CAD\s*|CA)?\$|\bDOE\b",
     re.IGNORECASE,
@@ -86,15 +81,14 @@ class Blocker(StrictModel):
 class Pay(StrictModel):
     minimum: float | None = Field(ge=0, allow_inf_nan=False)
     maximum: float | None = Field(ge=0, allow_inf_nan=False)
+    scheduled_raise_to: float | None = Field(gt=0, allow_inf_nan=False)
     currency: str | None
-    unit: Literal["hourly", "annual", "unknown"]
-    full_time: bool
+    unit: Literal["hourly", "weekly", "biweekly", "semimonthly", "monthly", "annual", "unknown"]
+    weekly_hours: float | None = Field(gt=0, le=168, allow_inf_nan=False)
     negotiable: bool
 
     @model_validator(mode="after")
     def valid_range(self) -> Self:
-        if (self.minimum is None) != (self.maximum is None):
-            raise ValueError("Pay minimum and maximum must both be known or both be null")
         if self.minimum is not None and self.maximum is not None and self.minimum > self.maximum:
             raise ValueError("Pay minimum exceeds maximum")
         return self
@@ -104,6 +98,9 @@ class Judgment(StrictModel):
     canonical_job_id: str = Field(min_length=1)
     duplicate_job_ids: list[str]
     base_score: int = Field(ge=0, le=100)
+    ceiling: Literal[100, 84, 79, 74, 54]
+    progression: str | None = Field(min_length=1)
+    term: Literal["permanent", "short", "long", "unknown"]
     blockers: list[Blocker]
     category: Category
     notes: str = Field(min_length=1, max_length=1200)
@@ -279,31 +276,13 @@ def needs_review(store: Store, job: ReviewJob, policy: str) -> bool:
         (job.job_id, policy, job.values["Updated At"])).fetchone() is None
 
 
-def annual_maximum(pay: Pay) -> float | None:
-    """Maximum pay per year, or None when it can't be trusted.
-
-    USD counts as CAD: only ZipRecruiter reports it, on Canadian postings, and the model can repeat it.
-    Hourly pay is annualized even when full_time is false: blank job types make the model report
-    false, and part-time/casual roles are already hard blockers. An unknown unit under $200 can only
-    be an hourly rate.
-    """
-    if pay.maximum is None or pay.currency not in {"CAD", "USD"}:
+def annual_pay(pay: Pay, amount: float | None) -> float | None:
+    """Annual base or, for hourly pay without stated hours, a screening figure only."""
+    if amount is None or pay.currency != "CAD":
         return None
-    hourly = pay.unit == "hourly" or (pay.unit == "unknown" and pay.maximum < 200)
-    if pay.unit == "unknown" and not hourly:
-        return None
-    annual = pay.maximum * 2080 if hourly else pay.maximum
-    return annual if annual >= MIN_PLAUSIBLE_ANNUAL else None
-
-
-def salary_pay(salary: str) -> Pay | None:
-    """Explicit hourly or annual pay in the Salary field. Other periods stay with the model."""
-    hourly, annual = bool(_SALARY_HOURLY.search(salary)), bool(_SALARY_ANNUAL.search(salary))
-    amounts = [float(amount.replace(",", "")) for amount in _SALARY_AMOUNT.findall(salary)]
-    if not amounts or hourly == annual or not _SALARY_CURRENCY.search(salary) or _SALARY_SHORTHAND.search(salary):
-        return None
-    return Pay(minimum=min(amounts), maximum=max(amounts), currency="CAD",
-               unit="hourly" if hourly else "annual", full_time=False, negotiable=False)
+    factor = {"annual": 1, "monthly": 12, "semimonthly": 24, "biweekly": 26, "weekly": 52,
+              "hourly": 52 * (pay.weekly_hours or 40)}.get(pay.unit)
+    return amount * factor if factor else None
 
 
 def pay_is_open(job: ReviewJob) -> bool:
@@ -312,15 +291,13 @@ def pay_is_open(job: ReviewJob) -> bool:
 
 def rule_judgment(job: ReviewJob) -> Judgment | None:
     """The Reject Python already knows without a model call, or None if the model must judge the job."""
-    pay = salary_pay(job.values["Salary"])
-    annual = annual_maximum(pay) if pay else None
-    if pay and annual is not None and annual < NEAR_FLOOR and not pay_is_open(job):
-        return Judgment(canonical_job_id=job.job_id, duplicate_job_ids=[], base_score=0, blockers=[],
-                        category="Other", notes=f"{SKIPPED}.", pay=pay)
+    # Even structured pay can contradict the description or omit paid hours.
     casual = _CASUAL.search(job.values["Description"])
     if casual and not _FULL_TIME.search(f"{job.values['Type']}\n{job.values['Description']}"):
-        unknown = Pay(minimum=None, maximum=None, currency=None, unit="unknown", full_time=False, negotiable=False)
+        unknown = Pay(minimum=None, maximum=None, currency=None, unit="unknown", weekly_hours=None,
+                      scheduled_raise_to=None, negotiable=False)
         return Judgment(canonical_job_id=job.job_id, duplicate_job_ids=[], base_score=0,
+                        ceiling=54, term="unknown", progression=None,
                         blockers=[Blocker(code="casual_role", evidence=casual.group(0))], category="Other",
                         notes=f'{SKIPPED}: the posting says "{casual.group(0)}".', pay=unknown)
     return None
@@ -357,7 +334,12 @@ def twin_judgment(store: Store, job: ReviewJob, group: list[ReviewJob], policy: 
 
 
 def job_data(focus: ReviewJob, group: list[ReviewJob]) -> str:
-    return json.dumps({"focus_job_id": focus.job_id, "jobs": [job_input(job) for job in group]}, ensure_ascii=False)
+    records = [job_input(job) for job in group]
+    for record in records:
+        if unverified_salary(record["Salary"]):
+            record["Salary"] = ""
+    return json.dumps({"focus_job_id": focus.job_id, "jobs": records,
+                       "review_month": datetime.now(ZoneInfo("America/Winnipeg")).strftime("%Y-%m")}, ensure_ascii=False)
 
 
 def run_codex(focus: ReviewJob, group: list[ReviewJob], config: ReviewConfig) -> Judgment:
@@ -447,23 +429,52 @@ def validate_references(result: Judgment, focus: ReviewJob, group: list[ReviewJo
         raise ValueError("The model did not review the requested Job ID")
 
 
+def pay_adjustment(pay: Pay, open_wording: bool) -> tuple[int, int, str]:
+    """Return ordering bonus, score ceiling and any verification needed."""
+    low, high = annual_pay(pay, pay.minimum), annual_pay(pay, pay.maximum)
+    top = high if high is not None else low
+    if top is None or top < MIN_PLAUSIBLE_ANNUAL:
+        return 0, 100, "verify base pay"
+    screen = pay.unit == "hourly" and pay.weekly_hours is None
+    if top < PAY_FLOOR:
+        flexible = high is None or (pay.negotiable and open_wording)
+        later = annual_pay(pay, pay.scheduled_raise_to)
+        note = f"CAD ${top:,.0f}/year" + (" at 40 h/week" if screen else "") + ", below the $55,000 floor"
+        if later is not None and later >= PAY_FLOOR:
+            return 0, 74, note + ", verify scheduled increase"
+        if top >= NEAR_FLOOR and (screen or flexible):
+            return 0, 74, note + (", verify paid hours" if screen else ", verify offer")
+        return 0, 54, note
+    if screen:
+        return 0, 100, "verify paid hours and annual base"
+    if low is None or low < PAY_FLOOR:
+        return 0, 100, "confirm at least $55,000 base"
+    return 2 if low >= 60000 else 0, 100, ""
+
+
 def finalize(result: Judgment, target: ReviewJob, canonical: ReviewJob) -> AIFields:
-    """Apply arithmetic and fixed decision rules."""
-    pay = result.pay
-    annual_max = annual_maximum(pay)
-    negotiable = pay.negotiable and (pay_is_open(target) or pay_is_open(canonical))
-    score = result.base_score
+    """Keep small ordering preferences inside the original fit band and every stricter cap."""
+    bonus, pay_cap, pay_note = pay_adjustment(result.pay, pay_is_open(canonical))
+    base = result.base_score
+    band = 74 if base < 75 else 84 if base < 85 else 100
+    bonus += 3 if result.progression and result.progression.strip() else 0
+    bonus += 2 if result.term == "permanent" else 0
+    score = min(base + bonus if base >= 55 else base, band, result.ceiling, pay_cap)
     notes = result.notes.strip()
     details: list[str] = []
     if not notes:
         raise ValueError("Model notes are blank")
-    if annual_max is not None and annual_max < PAY_FLOOR:
-        near = annual_max >= NEAR_FLOOR
-        score = min(score, 74 if negotiable or near else 54)
-        details.append(f"known pay is CAD ${annual_max:,.0f}/year, below the $55,000 floor"
-                       + (" but negotiable" if negotiable else " but within 5% of it" if near else ""))
+    if result.term == "short":
+        score = min(score, 74)
+        details.append("short or seasonal contract")
+    if pay_note and not result.blockers and (score >= 55 or pay_cap == 54):
+        details.append(pay_note)
     if result.blockers:
         score = min(score, 29)
+        if not notes.startswith(SKIPPED):
+            evidence = result.blockers[0].evidence.strip().rstrip(".")
+            if evidence and evidence not in notes:
+                details.append(evidence)
     decision: Decision = "Recommend" if score >= 75 else "Maybe" if score >= 55 else "Reject"
     category = result.category
     if any(blocker.code in {"unrelated", "software_qa"} for blocker in result.blockers):

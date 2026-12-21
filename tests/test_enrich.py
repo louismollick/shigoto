@@ -148,7 +148,7 @@ def test_jobbank_robots_failure_leaves_targets_pending(store: Store) -> None:
     assert len(store.missing_descriptions('jobbank', 60)) == 2
 
 
-def test_linkedin_salary_fills_empty_salary_only(store: Store) -> None:
+def test_linkedin_salary_fills_empty_and_preserves_conflicting_offers(store: Store) -> None:
     empty = add_job(store, 'linkedin', 'empty')
     known = add_job(store, 'linkedin', 'known')
     store.conn.execute("UPDATE jobs SET salary='$60,000' WHERE job_id=?", (known,))
@@ -156,7 +156,7 @@ def test_linkedin_salary_fills_empty_salary_only(store: Store) -> None:
                           delay=0) == 2
     rows = {r['job_id']: r for r in store.conn.execute('SELECT * FROM jobs')}
     assert rows[empty]['salary'] == 'CA$20.55/hr - CA$26.00/hr'
-    assert rows[known]['salary'] == '$60,000'
+    assert rows[known]['salary'] == '$60,000 | CA$20.55/hr - CA$26.00/hr'
 
 
 def test_failure_skips_to_next_job_without_stop_on_failure(store: Store) -> None:

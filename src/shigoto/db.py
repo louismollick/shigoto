@@ -4,7 +4,7 @@
 we've seen to its job. Postings with the same employer requisition, title and city are one job,
 even from the same source. Otherwise postings only merge across sources: two ids from the same source
 are two jobs, even with identical company/title/city. A job's fields come from its primary (first) source; other
-sources only fill blanks, so the content hash doesn't flip-flop between sources.
+sources fill blanks and contribute distinct pay figures, so the content hash doesn't flip-flop between sources.
 `content_hash` tracks edits to every field used for job-fit review. Reviewer data is backed up before
 each sheet rebuild; excluded jobs and their reviews remain here as history.
 """
@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import sqlite3
 from collections import defaultdict
 from dataclasses import dataclass
@@ -23,9 +24,10 @@ from typing import Literal
 
 from shigoto.config import Config
 from shigoto.employer import conflicts, employer_link, external_apply_url, requisition
-from shigoto.models import Job, Liveness, SourceLink, job_json
+from shigoto.models import Job, Liveness, SourceLink, job_from_json, job_json
 from shigoto.normalize import (RejectionReason, dedupe_key, norm_title, part_time_only, title_excluded,
                                title_matches, title_relevant, too_far)
+from shigoto.text import clean, unverified_salary
 
 log = logging.getLogger(__name__)
 
@@ -162,6 +164,21 @@ def make_job_id(job: Job, distinct: bool = False) -> str:
     return hashlib.sha1(key.encode()).hexdigest()[:16]
 
 
+def source_salary(source: str, value: str | None) -> str:
+    """Old SmartRecruiters ranges came directly from employers. Single amounts lost their bound."""
+    salary = clean(value)
+    if source == "smartrecruiters" and re.match(r"^[\d,.]+ - [\d,.]+ (CAD|USD)\b", salary):
+        return f"Employer: {salary}"
+    return salary
+
+
+def merge_salaries(*values: str) -> str:
+    """Keep distinct employer amounts for review, preferring them over estimates."""
+    amounts = [clean(part) for value in values if value for part in value.split(" | ")]
+    reliable = {amount for amount in amounts if not unverified_salary(amount)}
+    return " | ".join(sorted(reliable)) or next(iter(amounts), "")
+
+
 def content_hash(title: str, description: str, *, company: str = "", city: str = "",
                  location: str = "", salary: str = "", job_type: str = "") -> str:
     """Material changes to any review input advance Updated At."""
@@ -291,8 +308,9 @@ class Store:
         once a week so a requisition reopened at the same URL, or a wrong answer, can recover.
         """
         c = self.conn
-        mapped = c.execute("SELECT job_id FROM job_sources WHERE source=? AND source_id=?",
-                           (job.source, job.source_id)).fetchone()
+        mapped = c.execute(
+            "SELECT job_id, json_extract(raw, '$.salary') AS salary FROM job_sources WHERE source=? AND source_id=?",
+            (job.source, job.source_id)).fetchone()
         keys = source_requisitions(job.source, job.url, job.apply_url)
         same_requisition = None if mapped else self._same_requisition(keys, job.title, job.city)
         job_id: str = mapped["job_id"] if mapped else same_requisition or make_job_id(job)
@@ -323,16 +341,17 @@ class Store:
             for key in keys:
                 self._requisitions[key].add(job_id)
         posted = job.posted_date.isoformat() if job.posted_date else None
+        incoming = source_salary(job.source, job.salary)
         row = c.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
         if row is None:
             h = content_hash(job.title, job.description, company=job.company, city=job.city,
-                             location=job.location, salary=job.salary, job_type=job.job_type)
+                             location=job.location, salary=incoming, job_type=job.job_type)
             c.execute(
                 """INSERT INTO jobs (job_id, primary_source, title, company, city, location, description,
                    posted_date, salary, job_type, url, content_hash, first_seen, last_seen, updated_at)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (job_id, job.source, job.title, job.company, job.city, job.location, job.description,
-                 posted, job.salary, job.job_type, job.url, h, first_seen or now, last_seen or now, now),
+                 posted, incoming, job.job_type, job.url, h, first_seen or now, last_seen or now, now),
             )
             return "new"
 
@@ -341,13 +360,24 @@ class Store:
         primary = job.source == row["primary_source"] and c.execute(
             "SELECT source_id FROM job_sources WHERE job_id=? AND source=? ORDER BY first_seen, source_id LIMIT 1",
             (job_id, job.source)).fetchone()["source_id"] == job.source_id
+        salary = row["salary"]
+        prior = clean(mapped["salary"]) if mapped else ""
+        if incoming != prior or (incoming and incoming != salary):
+            # Rebuild from current source values so a corrected figure removes the conflict.
+            salaries = c.execute(
+                """SELECT source, json_extract(raw, '$.salary') FROM job_sources
+                   WHERE job_id=? AND raw IS NOT NULL ORDER BY first_seen, source, source_id""", (job_id,))
+            # LinkedIn detail pay may only exist in the merged job, outside the search snapshots.
+            replaced = {prior, source_salary(job.source, prior)}
+            retained = [value for value in salary.split(" | ") if value not in replaced]
+            salary = merge_salaries(*(source_salary(source, pay) for source, pay in salaries), *retained)
         merged: dict[str, str] = {
             "title": job.title if primary else row["title"],
             "company": (job.company or row["company"]) if primary else row["company"],
             "location": (job.location or row["location"]) if primary else row["location"],
             "description": job.description if (job.description and (primary or not row["description"]))
             else row["description"],
-            "salary": job.salary if (job.salary and (primary or not row["salary"])) else row["salary"],
+            "salary": salary,
             "job_type": (job.job_type or row["job_type"]) if primary else row["job_type"] or job.job_type,
             "city": job.city if primary else row["city"],
         }
@@ -468,7 +498,8 @@ class Store:
                    now: str) -> None:
         """Move `duplicate`'s links and reviewer values onto `keeper`, then delete it."""
         c, keep_id, drop_id = self.conn, keeper["job_id"], duplicate["job_id"]
-        fields = {name: keeper[name] or duplicate[name] for name in ("description", "salary", "job_type")}
+        fields = {name: keeper[name] or duplicate[name] for name in ("description", "job_type")}
+        fields["salary"] = merge_salaries(keeper["salary"], duplicate["salary"])
         h = content_hash(keeper["title"], fields["description"], company=keeper["company"], city=keeper["city"],
                          location=keeper["location"], salary=fields["salary"], job_type=fields["job_type"])
         # Open while either posting is: a stale closure can't hide a live posting, and closure checks
@@ -514,6 +545,14 @@ class Store:
     def set_meta(self, key: str, value: str) -> None:
         self.conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (key, value))
 
+    def previous_posting(self, source: str, source_id: str) -> Job | None:
+        """Recover only this listing's details, never pay merged from another board."""
+        row = self.conn.execute(
+            """SELECT raw FROM job_sources WHERE source=?1 AND source_id=?2
+               UNION ALL SELECT raw FROM rejected_postings WHERE source=?1 AND source_id=?2""",
+            (source, source_id)).fetchone()
+        return job_from_json(row["raw"]) if row and row["raw"] else None
+
     def reject(self, job: Job, raw: str, reason: RejectionReason, now: str, *, seen: bool = True) -> None:
         self.conn.execute(
             """INSERT INTO rejected_postings (source, source_id, raw, reason, first_seen, last_seen)
@@ -557,9 +596,9 @@ class Store:
         self.conn.commit()
 
     def set_description(self, job_id: str, description: str, now: str, salary: str = "") -> None:
-        """Store a fetched description. A detail-page salary only fills an empty salary."""
+        """Store a fetched description. Detail pay can fill missing or unverified pay."""
         row = self.conn.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
-        salary = row["salary"] or salary
+        salary = merge_salaries(row["salary"], salary)
         h = content_hash(row["title"], description, company=row["company"], city=row["city"],
                          location=row["location"], salary=salary, job_type=row["job_type"])
         self.conn.execute(

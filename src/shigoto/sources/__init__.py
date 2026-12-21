@@ -34,7 +34,7 @@ def build_sources(config: Config, matcher: CityMatcher, store: Store) -> list[So
     sources += [
         SuccessFactorsSource(boards.successfactors, terms, keywords, is_target),
         WorkdaySource(boards.workday, terms, keywords, is_target),
-        SmartRecruitersSource(boards.smartrecruiters, terms, keywords, is_target),
+        SmartRecruitersSource(boards.smartrecruiters, terms, keywords, is_target, store),
         BoardSource("greenhouse", boards.greenhouse, keywords, greenhouse_board),
         BoardSource("lever", boards.lever, keywords, lever_board),
         BoardSource("ashby", boards.ashby, keywords, ashby_board),

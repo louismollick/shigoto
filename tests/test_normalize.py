@@ -121,6 +121,41 @@ def test_recall_title_additions(title: str) -> None:
                      config.exclude_title_keywords, config.exclude_companies) is not None
 
 
+@pytest.mark.parametrize("title", [
+    "Manufacturing Technologist, Clean Room", "Cleanroom Technician", "Aseptic Processing Operator",
+    "Aseptic Process Technician", "Aseptic Filling Technician I", "Sanitation Compliance Coordinator",
+    "Regulatory Affairs Associate", "Food Regulatory Affairs Specialist", "Deviation/CAPA Specialist",
+    "Coordinator, QAIP (QS5)", "Contamination Control Specialist", "Bioburden Technician", "Batch Release Officer",
+    "Senior Food Safety Systems Analyst", "Sr. HACCP Systems Analyst", "Senior FSQA Systems Analyst",
+    "Quality Systems Analyst I", "Sr. Analyst, QC Microbiology", "Senior Quality Control Microbiologist",
+    "Document Management & QA Support Coordinator", "QA Support Analyst", "QC Support Analyst",
+    "QA supporting manufacturing", "Laboratory Quality Support", "FSQA Process Leader",
+    "Quality Specialist - Manufacturing", "QA/QC Inspector - Textiles",
+])
+def test_discovery_passes_board_filter_and_normalization(title: str) -> None:
+    config = load_config(Path("config.yaml"))
+    assert title_matches(title, config.title_keywords)  # Boards check before fetching a description.
+    posting = job(title=title, source="workday")
+    assert normalize(posting, CityMatcher(config.cities), config.title_keywords, config.exclude_title_keywords,
+                     config.exclude_companies, config.exclude_title_exceptions, config.too_far_locations) is posting
+
+
+@pytest.mark.parametrize("title", [
+    "Senior Food Safety Manager", "Director, Quality Systems Analyst", "Sr. FSQA Supervisor",
+    "Senior HACCP Team Lead", "Head of Food Safety", "VP, Quality", "Sr. QC Microbiology Engineer",
+    "Senior Quality Systems Analyst", "Food Safety Business Systems Analyst", "Systems Analyst, Quality Reporting",
+    "Data Quality Systems Analyst", "Software Quality Systems Analyst", "IT Systems Analyst - Food Safety",
+    "QA Automation Analyst", "QA Technical Support Specialist", "Customer Support Analyst - Quality",
+    "Customer Service Representative - Product Testing", "Sales Quality Assurance Specialist",
+    "Account Management Analyst", "Account Executive - Laboratory Services", "Account Manager - Quality",
+    "Application Support Analyst", "Technical Support Analyst, QA", "Production Supervisor, Aseptic Filling",
+])
+def test_discovery_exceptions_do_not_override_other_exclusions(title: str) -> None:
+    config = load_config(Path("config.yaml"))
+    assert rejection_reason(job(title=title, city="Toronto"), config.title_keywords, config.exclude_title_keywords,
+                            config.exclude_companies, config.exclude_title_exceptions) == "excluded_title"
+
+
 @pytest.mark.parametrize(("title", "excluded"), [
     ("Senior Quality Lab Technician", False), ("Sr. QA Technician", False), ("Senior Food Technologist", False),
     ("Sr Laboratory Analyst", False), ("Senior QA Specialist", True), ("Senior Lab Manager", True),

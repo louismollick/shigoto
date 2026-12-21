@@ -1,5 +1,6 @@
 import json as jsonlib
 import math
+from pathlib import Path
 
 import pytest
 import requests
@@ -7,6 +8,7 @@ from jobspy import scrape_jobs
 from pytest import MonkeyPatch
 
 from shigoto.config import SlugBoard
+from shigoto.db import Store
 from shigoto.sources import ats
 from shigoto.sources.jobbank import parse_feed
 from shigoto.sources.jobspy_source import build_queries, description_salary, format_salary, row_to_job
@@ -79,8 +81,8 @@ def test_description_salary(description: str, expected: str) -> None:
 @pytest.mark.parametrize(("lo", "hi", "expected"), [
     (23.25, 23.25, "23.25 CAD hourly"),
     (23.25, 25.5, "23.25 - 25.5 CAD hourly"),
-    (23.0, None, "23 CAD hourly"),
-    (None, 23.25, "23.25 CAD hourly"),
+    (23.0, None, "from 23 CAD hourly"),
+    (None, 23.25, "up to 23.25 CAD hourly"),
     (math.nan, math.nan, "23.25 CAD hourly"),
     (None, None, "23.25 CAD hourly"),
 ])
@@ -113,7 +115,8 @@ def test_jobspy_description_pay_reaches_job() -> None:
 @pytest.mark.parametrize("bounds,expected", [
     ({"value": 22.25}, "22.25 CAD hourly"),
     ({"min": 20.5, "max": 25}, "20.5 - 25 CAD hourly"),
-    ({"min": 20.5, "max": None}, "20.5 CAD hourly"),
+    ({"min": 20.5, "max": None}, "from 20.5 CAD hourly"),
+    ({"min": None, "max": 25}, "up to 25 CAD hourly"),
 ])
 def test_indeed_compensation_reaches_job(monkeypatch: MonkeyPatch, estimated: bool,
                                        bounds: dict[str, float | None], expected: str) -> None:
@@ -150,28 +153,29 @@ def test_indeed_compensation_reaches_job(monkeypatch: MonkeyPatch, estimated: bo
                      location="Toronto, ON", country_indeed="Canada", results_wanted=1, verbose=0)
     [row] = df.to_dict("records")
     job = row_to_job({str(key): value for key, value in row.items()}, "Toronto")
-    assert job is not None and job.salary == expected
+    label = "Estimate: " if estimated else "Employer: "
+    assert job is not None and job.salary == label + expected
 
 
 def test_jobspy_salary_without_interval_or_currency() -> None:
-    assert format_salary({"min_amount": 22.25}) == "22.25 CAD"
+    assert format_salary({"min_amount": 22.25}) == "from 22.25 (currency unknown)"
 
 
 @pytest.mark.parametrize("compensation,expected", [
-    ({"min": 20.5, "max": 20.5, "currency": "CAD", "period": "HOURLY"}, "20.5 CAD hourly"),
-    ({"min": 31, "max": 41, "currency": "CAD", "period": "HOURLY"}, "31 - 41 CAD hourly"),
-    ({"min": 55000, "currency": "CAD", "period": "YEARLY"}, "55,000 CAD yearly"),
-    ({"max": 60000, "currency": "USD", "period": "YEARLY"}, "60,000 USD yearly"),
-    ({"min": 25}, "25 CAD"),
+    ({"min": 20.5, "max": 20.5, "currency": "CAD", "period": "HOURLY"}, "Employer: 20.5 CAD hourly"),
+    ({"min": 31, "max": 41, "currency": "CAD", "period": "HOURLY"}, "Employer: 31 - 41 CAD hourly"),
+    ({"min": 55000, "currency": "CAD", "period": "YEARLY"}, "Employer: from 55,000 CAD yearly"),
+    ({"max": 60000, "currency": "USD", "period": "YEARLY"}, "Employer: up to 60,000 USD yearly"),
+    ({"min": 25}, "Employer: from 25 (currency unknown)"),
     ({}, ""), (None, ""),
 ])
-def test_smartrecruiters_structured_salary(monkeypatch: MonkeyPatch,
+def test_smartrecruiters_structured_salary(tmp_path: Path, monkeypatch: MonkeyPatch,
                                          compensation: dict[str, object] | None, expected: str) -> None:
     monkeypatch.setattr(ats._session, "get_json", lambda url: {
         "compensation": compensation,
         "jobAd": {"sections": {"jobDescription": {"text": "<p>Test samples.</p>"}}},
     })
-    source = ats.SmartRecruitersSource([], [], [], lambda location: True)
+    source = ats.SmartRecruitersSource([], [], [], lambda location: True, Store(tmp_path / "jobs.db"))
     job = source._detail(SlugBoard(name="SGS", slug="SGS"), {"id": "1", "name": "Lab Technician"}, "Toronto")
     assert job.salary == expected
     assert "Test samples." in job.description

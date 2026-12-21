@@ -12,6 +12,15 @@ _WS = re.compile(r"[ \t\r\f\v]+")
 _BLANK_LINES = re.compile(r"\n\s*\n\s*\n+")
 
 
+# Old JobSpy values silently combined estimates, starts and fixed pay. Leave the description
+# intact for the model to recover employer pay, without anchoring on that unreliable number.
+_UNVERIFIED = re.compile(r"^(?:Estimate:|(?:from |up to )?[\d,.]+(?: - [\d,.]+)? (?:CAD|USD)\b)", re.I)
+
+
+def unverified_salary(salary: str) -> bool:
+    return bool(_UNVERIFIED.match(salary.strip()))
+
+
 def clean(value: object) -> str:
     """Collapse whitespace; treat None/NaN-ish values as empty."""
     if value is None:

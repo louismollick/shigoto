@@ -13,8 +13,9 @@ from datetime import datetime, timedelta
 
 import jobspy.linkedin
 import jobspy.ziprecruiter
-from jobspy import scrape_jobs
-from jobspy.model import ScraperInput
+from jobspy import SCRAPER_MAPPING, scrape_jobs
+from jobspy.indeed import Indeed
+from jobspy.model import JobPost, ScraperInput, Site
 from jobspy.util import TLSRotating
 
 from shigoto.config import City, JobSpySite
@@ -41,6 +42,24 @@ _PROXIED_RETRY_SECONDS = 60
 # LinkedIn rations each IP: through the static proxy, pages 12s apart got 429 every other request,
 # while 30s apart passed 10 of 10 (Nov 2026). JobSpy waits 3-7s between pages by default.
 setattr(jobspy.linkedin.LinkedIn, "delay", (25, 35))
+
+
+class _Indeed(Indeed):
+    """JobSpy 1.5 otherwise serializes both Indeed estimates and employer pay as direct_data."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.log = logging.getLogger("jobspy.indeed")  # Keep errors visible to _BlockDetector.
+
+    def _process_job(self, raw: dict[str, object]) -> JobPost:
+        job = super()._process_job(raw)
+        pay = raw.get("compensation")
+        if isinstance(pay, dict):
+            job.salary_source = "Employer" if pay.get("baseSalary") else "Estimate"
+        return job
+
+
+SCRAPER_MAPPING[Site.INDEED] = _Indeed
 
 
 class _BlockDetector(logging.Handler):
@@ -343,8 +362,13 @@ def description_salary(description: str, default_currency: str = "CAD") -> str:
 def format_salary(row: Mapping[str, object]) -> str:
     lo, hi = row.get("min_amount"), row.get("max_amount")
     amounts = [float(v) for v in (lo, hi) if isinstance(v, (int, float)) and math.isfinite(v)]
-    currency = clean(row.get("currency")) or "CAD"
+    currency = clean(row.get("currency"))
     if not amounts:
-        return description_salary(clean_text(row.get("description")), currency)
+        return description_salary(clean_text(row.get("description")), currency or "CAD")
     interval = clean(row.get("interval"))
-    return _format_pay(amounts, currency, interval)
+    source = clean(row.get("salary_source"))
+    label = f"{source}: " if source in {"Employer", "Estimate"} else ""
+    bound = ""
+    if len(amounts) == 1:
+        bound = "from " if amounts[0] == lo else "up to "
+    return label + bound + _format_pay(amounts, currency or "(currency unknown)", interval)

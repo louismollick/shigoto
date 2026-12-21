@@ -37,6 +37,55 @@ def test_cross_source_dedupe_and_change_detection(tmp_path: Path) -> None:
     assert changed.updated_at == "t3" and changed.first_seen == "t1"
 
 
+@pytest.mark.parametrize("estimate", ["Estimate: 48,000 CAD yearly", "21 CAD hourly"])
+def test_secondary_employer_pay_replaces_estimate_and_stays_stable(tmp_path: Path, estimate: str) -> None:
+    store = Store(tmp_path / "t.db")
+    primary = job(salary=estimate)
+    secondary = job(source="linkedin", source_id="li-1", salary="CA$62,000/yr")
+    assert store.upsert(primary, "t1") == "new"
+    assert store.upsert(secondary, "t2") == "changed"
+    assert store.upsert(primary, "t3") == "seen"
+    [saved] = store.visible_jobs()
+    assert saved.salary == secondary.salary and saved.updated_at == "t2"
+
+
+def test_conflicting_employer_pay_survives_until_corrected(tmp_path: Path) -> None:
+    store = Store(tmp_path / "t.db")
+    first = job(salary="Employer: 54,000 CAD yearly")
+    second = job(source="smartrecruiters", source_id="sr-2", salary="Employer: 62,000 CAD yearly")
+    assert store.upsert(first, "t1") == "new"
+    assert store.upsert(second, "t2") == "changed"
+    assert store.upsert(first, "t3") == "seen"
+    assert store.visible_jobs()[0].salary == f"{first.salary} | {second.salary}"
+    assert store.upsert(replace(first, salary=second.salary), "t4") == "changed"
+    assert store.visible_jobs()[0].salary == second.salary
+
+
+def test_withdrawn_pay_clears_only_its_source_and_normalizes_raw_spacing(tmp_path: Path) -> None:
+    store = Store(tmp_path / "t.db")
+    first = job(salary="Employer: 54,000 CAD yearly")
+    other = job(source="jobbank", source_id="jb-2", salary="$62,000 annually")
+    raw = job_json(replace(other, salary="  $62,000   annually "))
+    store.upsert(first, "t1")
+    store.upsert(other, "t2", raw=raw)
+    assert store.visible_jobs()[0].salary == "$62,000 annually | Employer: 54,000 CAD yearly"
+    assert store.upsert(replace(other, salary=""), "t3") == "changed"
+    assert store.visible_jobs()[0].salary == first.salary
+    assert store.upsert(replace(first, salary=""), "t4") == "changed"
+    assert store.visible_jobs()[0].salary == ""
+
+
+def test_detail_pay_survives_search_pay_changes(tmp_path: Path) -> None:
+    store = Store(tmp_path / "t.db")
+    store.upsert(job(source="linkedin", source_id="li-1", description=""), "t1")
+    [saved] = store.visible_jobs()
+    store.set_description(saved.job_id, "Test food.", "t2", "CA$60,000/yr")
+    store.upsert(job(salary="Employer: 65,000 CAD yearly"), "t3")
+    assert store.visible_jobs()[0].salary == "CA$60,000/yr | Employer: 65,000 CAD yearly"
+    store.upsert(job(salary=""), "t4")
+    assert store.visible_jobs()[0].salary == "CA$60,000/yr"
+
+
 def test_same_source_postings_stay_separate(tmp_path: Path) -> None:
     store = Store(tmp_path / "t.db")
     t1, t2 = "2026-10-01T12:00:00+00:00", "2026-10-02T12:00:00+00:00"
@@ -725,3 +774,25 @@ def test_smartrecruiters_board_ids_do_not_split_one_opening(tmp_path: Path) -> N
                      apply_url="https://jobs.smartrecruiters.com/SGS/744000153263178-qa"), "t2")
     store.commit()
     assert len(store.visible_jobs()) == 1
+
+
+def test_replay_recovers_only_unambiguous_smartrecruiters_ranges(tmp_path: Path) -> None:
+    config = config_for(tmp_path / "jobs.db")
+    store = Store(config.db_path)
+    old = job(source="smartrecruiters", source_id="SGS:1", salary="48,000 - 50,000 CAD yearly")
+    store.upsert(old, "t1")
+    store.upsert(replace(old, source_id="SGS:2", title="QA Clerk", salary="50,000 CAD yearly"), "t1")
+    store.upsert(job(title="QA Analyst", salary=old.salary), "t1")
+    # Simulate the merged row before the source of pay was labelled.
+    store.conn.execute("UPDATE jobs SET salary=? WHERE title=?", (old.salary, old.title))
+    store.commit()
+    store.close()
+    reprocess(config, sync_sheet=False)
+    assert reprocess(config, sync_sheet=False).get("changed", 0) == 0
+    store = Store(config.db_path)
+    assert {j.title: j.salary for j in store.visible_jobs()} == {
+        old.title: "Employer: 48,000 - 50,000 CAD yearly", "QA Clerk": "50,000 CAD yearly",
+        "QA Analyst": "48,000 - 50,000 CAD yearly",
+    }
+    store.upsert(replace(old, salary=""), "t2")
+    assert next(j.salary for j in store.visible_jobs() if j.title == old.title) == ""
