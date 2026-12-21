@@ -1,5 +1,6 @@
 import json as jsonlib
 import math
+from pathlib import Path
 
 import pytest
 import requests
@@ -7,6 +8,7 @@ from jobspy import scrape_jobs
 from pytest import MonkeyPatch
 
 from shigoto.config import SlugBoard
+from shigoto.db import Store
 from shigoto.sources import ats
 from shigoto.sources.jobbank import parse_feed
 from shigoto.sources.jobspy_source import build_queries, description_salary, format_salary, row_to_job
@@ -167,13 +169,13 @@ def test_jobspy_salary_without_interval_or_currency() -> None:
     ({"min": 25}, "Employer: from 25 (currency unknown)"),
     ({}, ""), (None, ""),
 ])
-def test_smartrecruiters_structured_salary(monkeypatch: MonkeyPatch,
+def test_smartrecruiters_structured_salary(tmp_path: Path, monkeypatch: MonkeyPatch,
                                          compensation: dict[str, object] | None, expected: str) -> None:
     monkeypatch.setattr(ats._session, "get_json", lambda url: {
         "compensation": compensation,
         "jobAd": {"sections": {"jobDescription": {"text": "<p>Test samples.</p>"}}},
     })
-    source = ats.SmartRecruitersSource([], [], [], lambda location: True)
+    source = ats.SmartRecruitersSource([], [], [], lambda location: True, Store(tmp_path / "jobs.db"))
     job = source._detail(SlugBoard(name="SGS", slug="SGS"), {"id": "1", "name": "Lab Technician"}, "Toronto")
     assert job.salary == expected
     assert "Test samples." in job.description

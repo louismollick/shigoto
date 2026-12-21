@@ -733,14 +733,15 @@ def test_oracle_requisition_lookup(monkeypatch: MonkeyPatch, data: object, expec
     assert 'finder=ById;Id=%22119%22,siteNumber=CX_4' in urls[0] and urls[0].startswith("https://ibanqy.fa.ocs")
 
 
-def test_failed_smartrecruiters_detail_is_still_a_sighting(monkeypatch: MonkeyPatch) -> None:
+def test_failed_smartrecruiters_detail_is_still_a_sighting(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
     def get_json(url: str, **kwargs: object) -> object:
         if url.endswith("/postings"):
             return {"totalFound": 1, "content": [{"id": "1", "name": "QA", "location": {"fullLocation": "Toronto"}}]}
         raise requests.ConnectionError()
 
     monkeypatch.setattr(ats._session, "get_json", get_json)
-    source = ats.SmartRecruitersSource([SlugBoard(slug="SGS", name="SGS")], ["qa"], ["QA"], lambda location: True)
+    source = ats.SmartRecruitersSource([SlugBoard(slug="SGS", name="SGS")], ["qa"], ["QA"],
+                                      lambda location: True, Store(tmp_path / "jobs.db"))
     [job] = list(source.fetch())
     assert (job.source_id, job.description, job.location) == ("SGS:1", "", "Toronto")
 
@@ -906,3 +907,32 @@ def test_zip_recruiter_never_votes_on_a_job_with_other_evidence(monkeypatch: Mon
     assert check_liveness(store, config()) == {"liveness_checked": 1, "closed": 1}
     assert "zip_recruiter" not in [link.source for link in calls]
     store.close()
+
+
+def test_smartrecruiters_failure_preserves_pay_until_confirmed_removed(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+    store = Store(tmp_path / "jobs.db")
+    board = SlugBoard(slug="SGS", name="SGS")
+    source = ats.SmartRecruitersSource([board], ["qa"], ["QA"], lambda location: True, store)
+    posting = {"id": "1", "name": "QA"}
+    detail = {"postingUrl": "https://jobs.smartrecruiters.com/SGS/1-qa",
+              "jobAd": {"sections": {"description": {"text": "Test samples."}}}}
+    paid = {**detail, "compensation": {"min": 50000, "max": 50000, "currency": "CAD", "period": "YEARLY"}}
+    responses = iter([paid, requests.Timeout(), {}, {"jobAd": {"sections": {}}}, paid, detail])
+
+    def get_json(url: str) -> object:
+        result = next(responses)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    monkeypatch.setattr(ats._session, "get_json", get_json)
+    for i in range(5):
+        job = source._detail(board, posting, "Toronto")
+        assert store.upsert(job, f"t{i}") == ("new" if i == 0 else "seen")
+        [saved] = store.visible_jobs()
+        assert saved.salary == "Employer: 50,000 CAD yearly"
+        assert saved.updated_at == "t0" and saved.url == detail["postingUrl"]
+        raw, last_seen = store.conn.execute("SELECT raw, last_seen FROM job_sources").fetchone()
+        assert json.loads(raw)["salary"] == saved.salary and last_seen == f"t{i}"
+    assert store.upsert(source._detail(board, posting, "Toronto"), "t5") == "changed"
+    assert store.visible_jobs()[0].salary == ""

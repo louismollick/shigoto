@@ -774,3 +774,25 @@ def test_smartrecruiters_board_ids_do_not_split_one_opening(tmp_path: Path) -> N
                      apply_url="https://jobs.smartrecruiters.com/SGS/744000153263178-qa"), "t2")
     store.commit()
     assert len(store.visible_jobs()) == 1
+
+
+def test_replay_recovers_only_unambiguous_smartrecruiters_ranges(tmp_path: Path) -> None:
+    config = config_for(tmp_path / "jobs.db")
+    store = Store(config.db_path)
+    old = job(source="smartrecruiters", source_id="SGS:1", salary="48,000 - 50,000 CAD yearly")
+    store.upsert(old, "t1")
+    store.upsert(replace(old, source_id="SGS:2", title="QA Clerk", salary="50,000 CAD yearly"), "t1")
+    store.upsert(job(title="QA Analyst", salary=old.salary), "t1")
+    # Simulate the merged row before the source of pay was labelled.
+    store.conn.execute("UPDATE jobs SET salary=? WHERE title=?", (old.salary, old.title))
+    store.commit()
+    store.close()
+    reprocess(config, sync_sheet=False)
+    assert reprocess(config, sync_sheet=False).get("changed", 0) == 0
+    store = Store(config.db_path)
+    assert {j.title: j.salary for j in store.visible_jobs()} == {
+        old.title: "Employer: 48,000 - 50,000 CAD yearly", "QA Clerk": "50,000 CAD yearly",
+        "QA Analyst": "48,000 - 50,000 CAD yearly",
+    }
+    store.upsert(replace(old, salary=""), "t2")
+    assert next(j.salary for j in store.visible_jobs() if j.title == old.title) == ""

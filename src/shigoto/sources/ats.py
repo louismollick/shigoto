@@ -15,6 +15,7 @@ from typing import Any
 import requests
 
 from shigoto.config import SlugBoard
+from shigoto.db import Store
 from shigoto.http import PoliteSession, RateLimited, RobotsDisallowed, posting_liveness
 from shigoto.models import Job, Liveness
 from shigoto.normalize import title_matches
@@ -131,7 +132,8 @@ class SmartRecruitersSource:
     MAX_PAGES = 3
 
     def __init__(self, boards: list[SlugBoard], terms: list[str], title_keywords: list[str],
-                 in_target_city: Callable[[str], bool]) -> None:
+                 in_target_city: Callable[[str], bool], store: Store) -> None:
+        self.store = store
         self.boards = boards
         self.terms = terms
         self.title_keywords = title_keywords
@@ -179,27 +181,37 @@ class SmartRecruitersSource:
         """A failed detail call still yields the posting: it's a sighting, and absence can close a job."""
         try:
             detail = _session.get_json(f"{self.API}/{board.slug}/postings/{posting['id']}")
-        except (requests.RequestException, RateLimited):
+        except (requests.RequestException, RateLimited, RobotsDisallowed, ValueError):
             log.exception("smartrecruiters detail %s failed", posting["id"])
             detail = {}
+        if not isinstance(detail, dict):
+            detail = {}
+        source_id = f"{board.slug}:{posting['id']}"
+        url = detail.get("postingUrl") or f"https://jobs.smartrecruiters.com/{board.slug}/{posting['id']}"
         compensation = detail.get("compensation") or {}
+        salary = format_salary({
+            "salary_source": "Employer",
+            "min_amount": compensation.get("min"), "max_amount": compensation.get("max"),
+            "currency": compensation.get("currency"), "interval": clean(compensation.get("period")).lower(),
+        })
         sections = (detail.get("jobAd") or {}).get("sections") or {}
         description = "\n\n".join(
             f"{s.get('title', '')}\n{html_to_text(s.get('text', ''))}" for s in sections.values() if s.get("text")
         )
+        # A search hit still confirms the job is live. An empty detail response
+        # doesn't establish that the employer withdrew its advertised pay.
+        if not description.strip() and not salary:
+            if previous := self.store.previous_posting(self.name, source_id):
+                description, salary, url = previous.description, previous.salary, previous.url
         return Job(
             source="smartrecruiters",
-            source_id=f"{board.slug}:{posting['id']}",
-            url=detail.get("postingUrl") or f"https://jobs.smartrecruiters.com/{board.slug}/{posting['id']}",
+            source_id=source_id,
+            url=url,
             title=clean(posting.get("name")),
             company=board.name,
             location=location,
             description=description,
-            salary=format_salary({
-                "salary_source": "Employer",
-                "min_amount": compensation.get("min"), "max_amount": compensation.get("max"),
-                "currency": compensation.get("currency"), "interval": clean(compensation.get("period")).lower(),
-            }),
+            salary=salary,
             posted_date=parse_date(posting.get("releasedDate")),
             job_type=clean((posting.get("typeOfEmployment") or {}).get("label")),
         )
