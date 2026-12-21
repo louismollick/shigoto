@@ -95,7 +95,7 @@ jobspy:
       - [microbiology, microbiologist, laboratory technician, lab technician, laboratory analyst,
          laboratory assistant, media preparation]
       - [QC analyst, quality control analyst, chemistry technician, analytical chemist,
-         environmental laboratory, environmental monitoring, quality associate]
+         environmental laboratory, environmental monitoring, quality associate, aseptic filling]
     rotate_groups: true
     use_proxy: true
     results_wanted: 50
@@ -143,17 +143,24 @@ title_keywords: [microbiolog*, laborator*, lab, quality, QA, QC, FSQA, HACCP, fo
                  analyst*, assurance, sterility, QMS, testing, GMP, bioanalytic*, chemical technologist*,
                  food inspector*, food inspection, preparation technician, diet technician,
                  baking technolog*, beverage technolog*, regulatory affairs coordinator, sanitation facilities coordinator,
+                 clean room, cleanroom, aseptic process*, aseptic filling, sanitation compliance,
+                 regulatory affairs associate, food regulatory, CAPA, QAIP, contamination control,
+                 bioburden, batch release,
                  # Nov 2026 audit: Certified Group "Micro Tech", Cargill "FSQR Technician" and a ministry
                  # "Bioassay Technologist" were open fits dropped on title.
                  micro tech*, FSQR, FSQ, bioassay*]
 
-# Then dropped if the title contains any of these (same matching rules). Seniority and part-time
-# titles are never a fit for her. The rest never scored 55+ across ~2,000 AI reviews (Oct 2026).
+# Then dropped if the title contains any of these (same matching rules). Exceptions below
+# apply to individual exclusions, so e.g. a senior food safety manager still fails.
 # Prefer specific roles over broad fields: lab/QC titles can include construction, business,
 # SAP, mechanical, pathology or scientist levels, and recall takes priority.
 exclude_title_keywords: [software, SDET, tester, game, games, QA automation, test automation, web developer,
                          full stack, frontend, backend, devops, dental, IT, bilingue, French,
-                         senior, sr, manager, director, supervisor, principal, engineer*, engineering,
+                         senior, sr, manager, director, supervisor, principal, head of, vice president, VP, team lead*,
+                         engineer*, engineering,
+                         customer support, customer service, customer care, client support, client services representative,
+                         technical support, tech support, sales, account management, account executive,
+                         account representative,
                          student, co-op, intern, internship, casual, part time, part-time,
                          data scientist, research scientist, postdoc*, post-doc*, professor, lecturer,
                          research chair, instructor*, tutor, tutors, electrical, automotive, aerospace, welding,
@@ -164,6 +171,7 @@ exclude_title_keywords: [software, SDET, tester, game, games, QA automation, tes
                          # clinical research and IT/data analyst roles.
                          hospital, hematology, BCGEU, CUPE, TA, biologist, clinical research,
                          research coordinator, business, support analyst, systems analyst, data analyst,
+                         data quality systems analyst,
                          AI, analyste,
                          # No reviewed match was Maybe/Recommend or applied to (Nov 9 audit, ~170 reviews):
                          # medical lab specialties needing CSMLS, nursing, rail/civil/building QC,
@@ -175,11 +183,15 @@ exclude_title_keywords: [software, SDET, tester, game, games, QA automation, tes
                          mechanical, architectural, teacher, sessional, demonstrator, expert,
                          market research]
 
-# Keep senior bench roles: "Senior Quality Lab Technician" (Mondelez) and "Senior QA Technician" (Sunrise
-# Soya) were Recommend-grade with no stated experience minimum. Other senior titles stay excluded.
+# Some senior bench and food safety roles have entry-level requirements. YA YA Foods'
+# Senior Food Safety Systems Analyst needs both exceptions and asks for 1-3 years.
 exclude_title_exceptions:
-  senior: &bench_titles [technician*, technolog*, lab, laborator*]
-  sr: *bench_titles
+  senior: &senior_titles [technician*, technolog*, lab, laborator*, food safety, HACCP, FSQA,
+                          QC microbiolog*, quality control microbiolog*]
+  sr: *senior_titles
+  systems analyst: [food safety systems analyst, quality systems analyst, HACCP systems analyst, FSQA systems analyst]
+  support analyst: [QA support analyst, QC support analyst,
+                    quality assurance support analyst, quality control support analyst]
 
 # Jobs from these employers are hidden (same matching rules, against the company name).
 exclude_companies: []

@@ -196,6 +196,7 @@ class SmartRecruitersSource:
             location=location,
             description=description,
             salary=format_salary({
+                "salary_source": "Employer",
                 "min_amount": compensation.get("min"), "max_amount": compensation.get("max"),
                 "currency": compensation.get("currency"), "interval": clean(compensation.get("period")).lower(),
             }),

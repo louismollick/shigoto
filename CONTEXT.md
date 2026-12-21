@@ -41,11 +41,11 @@ Calgary, Toronto, Vancouver or Ottawa, including anywhere within about one hour'
 _Avoid_: Target city, location
 
 **Pay Floor**:
-$55,000 CAD a year of base pay, with hourly pay annualized at 2080 hours. A job whose known pay tops out below it is rejected unless the pay is **Negotiable**.
+$55,000 CAD a year of base pay. A confirmed maximum below it is rejected. Hourly rates use stated paid hours. Without those hours, 40 hours per week is a screen only. A screen within 5% below the floor stays Maybe at best.
 _Avoid_: Pay preference, pay target
 
 **Negotiable**:
-Pay below the Pay Floor that can plausibly be negotiated up: the posting leaves it open ("depending on experience", "commensurate with experience"), or it tops out within 5% of the floor.
+Pay the employer explicitly leaves open. Open offers within 5% below the Pay Floor can be Maybe pending confirmation.
 _Avoid_: Flexible, DOE
 
 ### Review

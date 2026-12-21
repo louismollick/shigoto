@@ -17,8 +17,8 @@ from shigoto.db import Store
 from shigoto.models import Job
 from shigoto.review import (
     PROMPT, Blocker, Judgment, Pay, ReviewerUnavailable, ReviewJob, ReviewReport, ReviewSheet, WITHHELD,
-    annual_maximum, finalize, needs_review, policy_hash, read_jobs, review_rows, rule_judgment, run_claude, run_codex,
-    salary_pay, timestamp,
+    job_data, finalize, needs_review, policy_hash, read_jobs, review_rows, rule_judgment, run_claude, run_codex,
+    timestamp,
 )
 from shigoto.sheets import AI_COLUMNS
 
@@ -41,11 +41,17 @@ def record(job_id: str = "one", **changes: str) -> dict[str, str]:
     return values
 
 
+def annual(low: float | None, high: float | None, *, negotiable: bool = False) -> Pay:
+    return Pay(minimum=low, maximum=high, currency="CAD", unit="annual", weekly_hours=None,
+               scheduled_raise_to=None, negotiable=negotiable)
+
+
 def judgment(job_id: str = "one", **changes: object) -> Judgment:
     data: dict[str, object] = {"canonical_job_id": job_id, "duplicate_job_ids": [], "base_score": 89,
                               "blockers": [], "category": "Food QA",
+                              "ceiling": 100, "term": "unknown", "progression": None,
                               "notes": "Food sampling and QC records fit her Saputo role.",
-                              "pay": Pay(minimum=60000, maximum=60000, currency="CAD", unit="annual", full_time=True, negotiable=False)}
+                              "pay": annual(58000, 58000)}
     data.update(changes)
     return Judgment.model_validate(data)
 
@@ -179,48 +185,100 @@ def test_duplicate_job_ids_stop_without_writes(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(("score", "pay", "expected_score", "decision"), [
-    (89, 60000, 89, "Recommend"), (79, 50000, 54, "Reject"), (57, 45000, 54, "Reject"),
+    (89, 60000, 91, "Recommend"), (79, 50000, 54, "Reject"), (57, 45000, 54, "Reject"),
     (50, 45000, 50, "Reject"), (75, 55000, 75, "Recommend"),
-    # Within 5% of the floor counts as negotiable: Avalon Dairy's $26/hr is $54,080.
-    (96, 54080, 74, "Maybe"), (96, 52250, 74, "Maybe"), (96, 52249, 54, "Reject"),
+    # A confirmed below-floor ceiling stays below the floor, even within 5%.
+    (96, 54080, 54, "Reject"), (96, 52250, 54, "Reject"), (96, 52249, 54, "Reject"),
 ])
 def test_pay_floor(score: int, pay: int, expected_score: int, decision: str) -> None:
     _, [job] = read_jobs(Worksheet([record()]).rows, ReviewReport())
-    result = judgment(base_score=score, pay=Pay(minimum=pay, maximum=pay, currency="CAD", unit="annual", full_time=True, negotiable=False))
+    result = judgment(base_score=score, pay=annual(pay, pay))
     fields = finalize(result, job, job)
     assert (fields.score, fields.decision) == (expected_score, decision)
     assert ("below the $55,000" in fields.notes) == (pay < 55000)
 
 
-@pytest.mark.parametrize(("unit", "full_time", "currency", "amount", "expected"), [
-    ("hourly", True, "CAD", 23.25, 54), ("hourly", False, "CAD", 23.25, 54),
-    ("unknown", True, "CAD", 23.25, 54), ("unknown", True, "CAD", 45000, 89),
-    # ZipRecruiter labels Canadian pay USD, and Codex repeats it: Nature's Touch's $21.95/hr stayed Recommend.
-    ("hourly", True, "USD", 21.95, 54), ("annual", True, "USD", 45000, 54),
-    ("hourly", True, "EUR", 23.25, 89), ("annual", True, None, 45000, 89),
+@pytest.mark.parametrize(("unit", "amount", "hours", "expected"), [
+    ("hourly", 29, 36, 54), ("hourly", 29, 40, 91), ("hourly", 29, None, 89),
+    ("hourly", 26, None, 74), ("hourly", 26, 40, 54), ("hourly", 19, None, 54),
+    ("hourly", 37, None, 89), ("hourly", 2, None, 89), ("unknown", 23.25, None, 89),
+    ("biweekly", 2914, None, 91), ("semimonthly", 2500, None, 91),
+    ("hourly", 25, 43, 89), ("weekly", 1000, None, 54), ("monthly", 3900, None, 54), ("monthly", 5000, None, 91),
 ])
-def test_cad_hourly_pay_always_annualized(unit: str, full_time: bool, currency: str | None,
-                                                     amount: float, expected: int) -> None:
+def test_paid_hours_and_periods(unit: str, amount: float, hours: float | None, expected: int) -> None:
     _, [job] = read_jobs(Worksheet([record()]).rows, ReviewReport())
-    pay = Pay.model_validate({"minimum": amount, "maximum": amount, "currency": currency, "unit": unit, "full_time": full_time, "negotiable": False})
+    pay = Pay.model_validate({"minimum": amount, "maximum": amount, "currency": "CAD", "unit": unit,
+                              "weekly_hours": hours, "scheduled_raise_to": None, "negotiable": False})
+    fields = finalize(judgment(pay=pay), job, job)
+    assert fields.score == expected
+    if unit == "hourly" and hours is None and amount >= 26:
+        assert "paid hours" in fields.notes
+
+
+@pytest.mark.parametrize(("low", "high", "expected"), [
+    (59900, 59900, 89), (60000, 60000, 91), (60000, None, 91), (65000, 80000, 91),
+    (50000, 80000, 89), (None, 80000, 89), (None, 54999, 54), (54000, None, 74),
+    (52250, None, 74), (52249, None, 54), (55000, None, 89),
+])
+def test_bounds(low: float | None, high: float | None, expected: int) -> None:
+    _, [job] = read_jobs(Worksheet([record()]).rows, ReviewReport())
+    pay = annual(low, high)
     assert finalize(judgment(pay=pay), job, job).score == expected
+
+
+@pytest.mark.parametrize(("base", "ceiling", "expected"), [
+    (90, 100, 97), (95, 100, 100), (81, 100, 84), (78, 79, 79), (90, 74, 74),
+    (72, 100, 74), (52, 100, 52), (92, 54, 54),
+])
+def test_progression_and_stability_cannot_buy_fit(base: int, ceiling: int, expected: int) -> None:
+    _, [job] = read_jobs(Worksheet([record()]).rows, ReviewReport())
+    result = judgment(base_score=base, ceiling=ceiling, progression="Maintain HACCP plan", term="permanent",
+                      pay=annual(65000, 65000))
+    assert finalize(result, job, job).score == expected
+
+
+@pytest.mark.parametrize(("raise_to", "score"), [(None, 54), (54000, 54), (56000, 74)])
+def test_start_below_floor_needs_a_documented_raise(raise_to: float | None, score: int) -> None:
+    _, [job] = read_jobs(Worksheet([record(Salary="Employer: from 49,000 CAD yearly")]).rows, ReviewReport())
+    pay = Pay(minimum=49000, maximum=None, scheduled_raise_to=raise_to, currency="CAD",
+              unit="annual", weekly_hours=None, negotiable=True)
+    fields = finalize(judgment(pay=pay), job, job)
+    assert fields.score == score
+    assert ("verify scheduled increase" in fields.notes) == (score == 74)
+
+
+def test_comparable_permanent_and_growth_jobs_both_rank_high() -> None:
+    _, [job] = read_jobs(Worksheet([record()]).rows, ReviewReport())
+    assert finalize(judgment(term="permanent", progression="  "), job, job).score == 91
+    assert finalize(judgment(term="long", progression="Supplier audits"), job, job).score == 92
+    assert finalize(judgment(term="short", progression="Supplier audits"), job, job).score == 74
 
 
 @pytest.mark.parametrize(("maximum", "expected"), [(1611.47, 89), (14999, 89), (15000, 54)])
 def test_implausible_annual_pay_is_treated_as_unknown(maximum: float, expected: int) -> None:
     # Job Bank listed weekly pay ("$1,362.39 to $1,611.47 annually"); Codex reported it as annual.
     _, [job] = read_jobs(Worksheet([record()]).rows, ReviewReport())
-    pay = Pay(minimum=1362.39, maximum=maximum, currency="CAD", unit="annual", full_time=True, negotiable=False)
+    pay = annual(1362.39, maximum)
     fields = finalize(judgment(pay=pay), job, job)
     assert fields.score == expected and ("below the $55,000" in fields.notes) == (expected == 54)
 
 
+@pytest.mark.parametrize("currency", [None, "USD", "EUR"])
+def test_only_cad_affects_ranking(currency: str | None) -> None:
+    _, [job] = read_jobs(Worksheet([record()]).rows, ReviewReport())
+    for amount in (49000, 65000):
+        pay = annual(amount, amount).model_copy(update={"currency": currency})
+        fields = finalize(judgment(pay=pay), job, job)
+        assert fields.score == 89 and "Verify base pay" in fields.notes
+
+
 def test_crossing_range_and_unknown_pay_have_no_penalty() -> None:
     _, [job] = read_jobs(Worksheet([record()]).rows, ReviewReport())
-    crossing = Pay(minimum=50000, maximum=60000, currency="CAD", unit="annual", full_time=True, negotiable=False)
+    crossing = annual(50000, 60000)
     fields = finalize(judgment(pay=crossing), job, job)
-    assert fields.score == 89 and fields.notes == judgment().notes
-    unknown = Pay(minimum=None, maximum=None, currency=None, unit="unknown", full_time=False, negotiable=False)
+    assert fields.score == 89 and "confirm at least" in fields.notes.lower()
+    unknown = Pay(minimum=None, maximum=None, currency=None, unit="unknown", weekly_hours=None,
+                  scheduled_raise_to=None, negotiable=False)
     assert finalize(judgment(pay=unknown), job, job).score == 89
 
 
@@ -230,6 +288,7 @@ def test_hard_blocker_enforced_and_notes_timestamp_are_literal() -> None:
                       notes="=This is software testing.")
     fields = finalize(result, job, job)
     assert fields.score == 29 and fields.decision == "Reject" and fields.category == "Other"
+    assert "Required software test automation" in fields.notes
     assert fields.notes.startswith("=") and "information was limited" in fields.notes
     assert timestamp(fields.reviewed_at).utcoffset() is not None and "T" in fields.reviewed_at
 
@@ -554,10 +613,10 @@ def test_strict_result_rejects_extra_fields_and_string_scores() -> None:
 @pytest.mark.parametrize(("score", "expected", "decision"), [(89, 74, "Maybe"), (60, 60, "Maybe"), (50, 50, "Reject")])
 def test_negotiable_pay_caps_at_maybe(score: int, expected: int, decision: str) -> None:
     _, [job] = read_jobs(Worksheet([record(Description="Pay depends on experience.")]).rows, ReviewReport())
-    pay = Pay(minimum=45000, maximum=50000, currency="CAD", unit="annual", full_time=True, negotiable=True)
+    pay = annual(54000, 54000, negotiable=True)
     fields = finalize(judgment(base_score=score, pay=pay), job, job)
     assert (fields.score, fields.decision) == (expected, decision)
-    assert fields.notes.endswith("Known pay is CAD $50,000/year, below the $55,000 floor but negotiable.")
+    assert ("verify offer" in fields.notes) == (decision == "Maybe")
 
 
 @pytest.mark.parametrize("code", ["too_far", "off_hours_shift", "casual_role"])
@@ -565,7 +624,7 @@ def test_negotiable_pay_caps_at_maybe(score: int, expected: int, decision: str) 
 def test_new_blockers_cap_after_pay(code: str, negotiable: bool) -> None:
     _, [job] = read_jobs(Worksheet([record()]).rows, ReviewReport())
     blocker = Blocker.model_validate({"code": code, "evidence": "Explicit condition in the posting"})
-    pay = Pay(minimum=50000, maximum=50000, currency="CAD", unit="annual", full_time=True, negotiable=negotiable)
+    pay = annual(50000, 50000, negotiable=negotiable)
     fields = finalize(judgment(blockers=[blocker], pay=pay), job, job)
     assert fields.score == 29 and fields.decision == "Reject"
 
@@ -660,7 +719,7 @@ def test_result_published_before_the_latest_content_stays_pending(tmp_path: Path
 
 
 def test_skip_resumed_from_cache_still_counts_as_skipped(tmp_path: Path) -> None:
-    sheet = Worksheet([record(Salary="21 CAD hourly")])
+    sheet = Worksheet([record(Description="Status: Casual", Type="")])
     store = Store(tmp_path / "t.db")
     sheet.errors = [api_error(), api_error()]
     assert run(store, sheet).skipped == 0
@@ -670,33 +729,25 @@ def test_skip_resumed_from_cache_still_counts_as_skipped(tmp_path: Path) -> None
 
 def test_codex_negotiable_flag_needs_wording_in_the_posting() -> None:
     # ALS and Dynacare postings came back negotiable with nothing about pay being open.
-    pay = Pay(minimum=44678, maximum=44678, currency="CAD", unit="annual", full_time=True, negotiable=True)
+    pay = annual(54000, 54000, negotiable=True)
     _, [plain] = read_jobs(Worksheet([record()]).rows, ReviewReport())
     fields = finalize(judgment(pay=pay), plain, plain)
     assert (fields.score, fields.decision) == (54, "Reject") and "negotiable" not in fields.notes
-    _, [salary] = read_jobs(Worksheet([record(Salary="$21 to $22 hourly (to be negotiated)")]).rows, ReviewReport())
+    _, [salary] = read_jobs(Worksheet([record(Salary="$54,000 yearly (to be negotiated)")]).rows, ReviewReport())
     assert finalize(judgment(pay=pay), salary, salary).score == 74
-    assert finalize(judgment(pay=pay), plain, salary).score == 74
+    assert finalize(judgment(pay=pay), salary, plain).score == 54
+    _, [negotiation] = read_jobs(Worksheet([record(Description="Salary is open to negotiation.")]).rows, ReviewReport())
+    assert finalize(judgment(pay=pay), negotiation, negotiation).score == 74
     _, [closed] = read_jobs(Worksheet([record(Description="Salary is not negotiable.")]).rows, ReviewReport())
     assert finalize(judgment(pay=pay), closed, closed).score == 54
 
 
-@pytest.mark.parametrize(("salary", "unit", "maximum"), [
-    ("21 - 21.95 CAD hourly", "hourly", 21.95), ("21 - 21.95 USD hourly", "hourly", 21.95),
-    ("$18.50 to $20.00 hourly", "hourly", 20), ("CA$22.00/hr - CA$24.00/hr", "hourly", 24),
-    ("$21/hr - $22/hr", "hourly", 22), ("45,000 - 50,000 CAD yearly", "annual", 50000),
-    ("$48,000 annually", "annual", 48000), ("CA$47,000.00/yr - CA$50,000.00/yr", "annual", 50000),
-])
-def test_salary_pay_reads_every_stored_format(salary: str, unit: str, maximum: float) -> None:
-    pay = salary_pay(salary)
-    assert pay is not None and (pay.unit, pay.maximum, pay.currency) == (unit, maximum, "CAD")
-
-
-@pytest.mark.parametrize("salary", ["", "50,000 CAD", "$40,000 to $50,000", "4,597.8 - 5,469.59 CAD monthly",
-                                    "1,349.34 - 1,697.54 CAD weekly", "300 CAD daily", "45,000 EUR yearly",
-                                    "$45,000 - $60k annually", "CA$60K/yr"])
-def test_salary_pay_leaves_unclear_periods_and_currencies_unknown(salary: str) -> None:
-    assert salary_pay(salary) is None
+@pytest.mark.parametrize("salary", ["Estimate: 48,000 CAD yearly", "21 CAD hourly", "50,000 - 53,000 CAD yearly"])
+def test_estimated_or_legacy_pay_cannot_override_the_employer(salary: str) -> None:
+    _, [job] = read_jobs(Worksheet([record(Salary=salary, Description="Salary is $62,000.")]).rows, ReviewReport())
+    assert rule_judgment(job) is None
+    data = json.loads(job_data(job, [job]))["jobs"][0]
+    assert data["Salary"] == "" and data["Description"] == "Salary is $62,000."
 
 
 def skip_for(**changes: str) -> Judgment | None:
@@ -704,33 +755,12 @@ def skip_for(**changes: str) -> Judgment | None:
     return rule_judgment(job)
 
 
-@pytest.mark.parametrize("salary", ["21 CAD hourly", "21 USD hourly", "25 CAD hourly", "25.12 CAD hourly", "52,249 CAD yearly"])
-def test_known_pay_under_the_near_floor_line_skips_codex(salary: str) -> None:
-    result = skip_for(Salary=salary)
-    assert result is not None and not result.blockers and result.base_score == 0
-
-
 @pytest.mark.parametrize("salary", [
-    "25.13 CAD hourly", "52,250 CAD yearly", "50,000 - 60,000 CAD yearly", "60,000 CAD yearly",
-    # Garbled or mislabeled figures, which finalize also treats as unknown.
-    "2 CAD hourly", "$1,362.39 to $1,611.47 annually", "$21 to $22 hourly (to be negotiated)",
+    "Employer: 54,999 CAD yearly", "Employer: up to 54,000 CAD yearly", "Employer: 19 CAD hourly",
+    "Employer: from 54,000 CAD yearly", "Employer: 54,000 yearly (currency unknown)",
 ])
-def test_pay_codex_must_judge(salary: str) -> None:
+def test_salary_alone_never_skips_review(salary: str) -> None:
     assert skip_for(Salary=salary) is None
-
-
-@pytest.mark.parametrize(("description", "skipped"), [
-    ("Pay: From $20.00 per hour", False), ("From CAD $21/hour", False), ("From CA$21/hour", False),
-    ("Salary commensurate with experience.", False),
-    ("Starting at $21 an hour.", False), ("Wages are negotiable.", False),
-    ("Pay depending on your experience.", False), ("Wage based on qualifications.", False),
-    # Green Infrastructure's posting, a Maybe that the first version of this wording skipped.
-    ("The actual base rate will depend on several factors including experience.", False),
-    ("A valid licence is non-negotiable.", True), ("Depending on production needs.", True),
-    ("Salary is not negotiable.", True),
-])
-def test_open_pay_wording_keeps_low_pay_jobs_with_codex(description: str, skipped: bool) -> None:
-    assert (skip_for(Salary="21 CAD hourly", Description=description) is not None) == skipped
 
 
 @pytest.mark.parametrize(("description", "kind", "skipped"), [
@@ -748,7 +778,7 @@ def test_casual_wording_skips_codex(description: str, kind: str, skipped: bool) 
 
 
 def test_skipped_jobs_publish_a_reject_without_calling_codex(tmp_path: Path) -> None:
-    sheet = Worksheet([record("pay", Salary="21 CAD hourly"), record("casual", Title="Lab Assistant", Description="Status: Casual", Type=""),
+    sheet = Worksheet([record("casual", Title="Lab Assistant", Description="Status: Casual", Type=""),
                        record("fit", Title="Lab Technician")])
     store = Store(tmp_path / "t.db")
     judged: list[str] = []
@@ -759,36 +789,29 @@ def test_skipped_jobs_publish_a_reject_without_calling_codex(tmp_path: Path) -> 
 
     report = run(store, sheet, judge=judge)
     assert judged == ["fit"]
-    assert (report.reviewed, report.skipped, report.reject, report.recommend, report.pending) == (3, 2, 2, 1, 0)
-    assert report.stats()["ai_skipped"] == 2
+    assert (report.reviewed, report.skipped, report.reject, report.recommend, report.pending) == (2, 1, 1, 1, 0)
+    assert report.stats()["ai_skipped"] == 1
     rows = {row[HEADERS.index("Job ID")]: row for row in sheet.rows[1:]}
-    assert rows["pay"][HEADERS.index("AI Decision")] == "Reject" and rows["pay"][HEADERS.index("AI Score")] == "0"
-    assert rows["pay"][HEADERS.index("AI Notes")] == "Skipped AI review. Known pay is CAD $43,680/year, below the $55,000 floor."
     assert rows["casual"][HEADERS.index("AI Notes")] == 'Skipped AI review: the posting says "Status: Casual".'
     judged.clear()
     assert run(store, sheet, judge=judge).reviewed == 0 and not judged
 
 
 def test_skip_and_codex_coexist_in_one_duplicate_group(tmp_path: Path) -> None:
-    # The low-pay row is newest, so it is skipped first; Codex then judges its unpriced twin.
-    sheet = Worksheet([record("low", Salary="21 CAD hourly", **{"Updated At": "2026-10-09T10:00:00-05:00"}),
+    # The casual row is newest, so it is skipped before the full-time opening is judged.
+    sheet = Worksheet([record("casual", Description="Status: Casual", Type="", **{"Updated At": "2026-10-09T10:00:00-05:00"}),
                        record("blank", Salary="")])
     store = Store(tmp_path / "t.db")
-    report = run(store, sheet, judge=lambda job, *rest: judgment(job.job_id, duplicate_job_ids=["low"]))
+    report = run(store, sheet, judge=lambda job, *rest: judgment(job.job_id, duplicate_job_ids=["casual"]))
     assert (report.reviewed, report.skipped, report.failures) == (2, 1, [])
 
 
 def test_dry_run_previews_a_skip_without_saving(tmp_path: Path) -> None:
-    sheet = Worksheet([record(Salary="21 CAD hourly")])
+    sheet = Worksheet([record(Description="Status: Casual", Type="")])
     store = Store(tmp_path / "t.db")
     report = run(store, sheet, dry_run=True)
     assert report.previews["one"].decision == "Reject" and not sheet.writes
     assert store.conn.execute("SELECT count(*) FROM ai_results").fetchone()[0] == 0
-
-
-def test_annual_maximum_rejects_implausible_hourly_figures() -> None:
-    pay = Pay(minimum=2, maximum=2, currency="CAD", unit="hourly", full_time=False, negotiable=False)
-    assert annual_maximum(pay) is None
 
 
 def test_identical_repost_reuses_its_twins_judgment_without_codex(tmp_path: Path) -> None:
