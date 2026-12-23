@@ -473,8 +473,9 @@ def finalize(result: Judgment, target: ReviewJob, canonical: ReviewJob) -> AIFie
         score = min(score, 29)
         if not notes.startswith(SKIPPED):
             evidence = result.blockers[0].evidence.strip().rstrip(".")
-            if evidence and evidence not in notes:
-                details.append(evidence)
+            # Lead with the reason for the rejection so it isn't buried behind smaller gaps.
+            if evidence and not notes.startswith(evidence):
+                notes = f"{evidence}. {notes}"
     decision: Decision = "Recommend" if score >= 75 else "Maybe" if score >= 55 else "Reject"
     category = result.category
     if any(blocker.code in {"unrelated", "software_qa"} for blocker in result.blockers):

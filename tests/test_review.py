@@ -288,8 +288,8 @@ def test_hard_blocker_enforced_and_notes_timestamp_are_literal() -> None:
                       notes="=This is software testing.")
     fields = finalize(result, job, job)
     assert fields.score == 29 and fields.decision == "Reject" and fields.category == "Other"
-    assert "Required software test automation" in fields.notes
-    assert fields.notes.startswith("=") and "information was limited" in fields.notes
+    assert fields.notes.startswith("Required software test automation. =This is software testing.")
+    assert "information was limited" in fields.notes
     assert timestamp(fields.reviewed_at).utcoffset() is not None and "T" in fields.reviewed_at
 
 
