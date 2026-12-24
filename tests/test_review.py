@@ -1225,3 +1225,48 @@ def test_cached_copy_still_checks_reported_rate_when_canonical_closed(tmp_path: 
         assert run(store, sheet, judge=lambda *_: judgment("main", duplicate_job_ids=["copy"], pay=pay)).recommend == 2
     sheet.rows[1][HEADERS.index("Status")] = "Closed"
     assert run(store, sheet, judge=lambda *_: judgment("copy", pay=pay)).reject == 1
+
+
+@pytest.mark.parametrize("count", [1, 12])
+def test_displayed_salary_survives_review_and_sync_without_becoming_evidence(tmp_path: Path, count: int) -> None:
+    from shigoto.sheets import HEADER, job_row, sheet_salaries
+
+    store = Store(tmp_path / "jobs.db")
+    raw = "$38.04 hourly"
+    for i in range(count):
+        store.upsert(Job("jobbank", str(i), f"https://jobbank/{i}", "QA Technician", f"Lab {i}", "Toronto",
+                         description="30 to 40 hours per week", salary=raw, city="Toronto"),
+                     "2026-10-08T10:00:00-05:00")
+    jobs = store.visible_jobs()
+    before = sheet_salaries(store, jobs)
+    assert set(before.values()) == {"CAD $38.04/hr · hours unknown"}
+    sheet = Worksheet([dict(zip(HEADER, job_row(j, 100, salary=before[j.job_id]))) for j in jobs], HEADER)
+
+    def judge(job: ReviewJob, group: list[ReviewJob], config: ReviewConfig) -> Judgment:
+        assert job.values["Salary"] == raw
+        pay = annual(38.04, 38.04).model_copy(update={"unit": "hourly", "weekly_hours": 30, "max_weekly_hours": 40})
+        return judgment(job.job_id, pay=pay)
+
+    report = run(store, sheet, judge=judge)
+    assert report.reviewed == count and report.pending == 0 and not report.failures
+    label = "CAD $38.04/hr · 30–40 h/wk"
+    assert all(row[HEADER.index("Salary")] == label for row in sheet.rows[1:])
+    assert set(sheet_salaries(store, jobs).values()) == {label}
+    assert all(j.salary == raw for j in store.visible_jobs())
+    assert run(store, sheet, judge=lambda *_: pytest.fail("display changed review")).pending == 0
+    store.set_description(jobs[0].job_id, "New posting", "2099-01-01T10:00:00-05:00")
+    assert sheet_salaries(store, store.visible_jobs())[jobs[0].job_id] == before[jobs[0].job_id]
+
+
+def test_skipped_model_review_keeps_the_employer_quote(tmp_path: Path) -> None:
+    from shigoto.sheets import HEADER, job_row, sheet_salaries
+
+    store = Store(tmp_path / "jobs.db")
+    store.upsert(Job("indeed", "1", "https://indeed/1", "QA Technician", "Lab", "Toronto",
+                     description="Job type: casual", salary="Employer: 32 CAD hourly", city="Toronto"),
+                 "2026-10-08T10:00:00-05:00")
+    jobs = store.visible_jobs()
+    sheet = Worksheet([dict(zip(HEADER, job_row(jobs[0], 100)))], HEADER)
+    assert run(store, sheet, judge=lambda *_: pytest.fail("casual")).skipped == 1
+    assert sheet.rows[1][HEADER.index("Salary")] == "CAD $32/hr · hours unknown"
+    assert sheet_salaries(store, jobs)[jobs[0].job_id] == sheet.rows[1][HEADER.index("Salary")]

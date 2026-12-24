@@ -24,19 +24,21 @@ from importlib.resources import files
 from math import floor
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Literal, Self, TypeVar
+from typing import Literal, TypeVar
 from zoneinfo import ZoneInfo
 
 import gspread
 from gspread.exceptions import APIError
 from gspread.utils import ValueInputOption, ValueRenderOption, rowcol_to_a1
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field
 from requests.exceptions import RequestException
 
 from shigoto.config import Config, ReviewConfig
 from shigoto.db import Store
 from shigoto.normalize import norm_company, norm_title
-from shigoto.sheets import AI_COLUMNS, APP_COLUMNS, job_row, open_worksheet
+from shigoto.pay import MIN_PLAUSIBLE_ANNUAL, Pay as Pay
+from shigoto.salary_display import display_salary
+from shigoto.sheets import AI_COLUMNS, APP_COLUMNS, SKIPPED, job_row, open_worksheet
 from shigoto.text import unverified_salary
 
 log = logging.getLogger(__name__)
@@ -45,10 +47,8 @@ PROMPT = files("shigoto").joinpath("review_prompt.md").read_text()
 POLICY_VERSION = "4"
 PAY_FLOOR = 55000
 UNKNOWN_PAY_POINTS = -2.5
-MIN_PLAUSIBLE_ANNUAL = 15000  # a smaller "annual" maximum is a mislabeled weekly or hourly figure
 NEAR_FLOOR = 0.95 * PAY_FLOOR  # screen for open offers and unknown hours only
 WITHHELD = "Notes withheld: write blocked."
-SKIPPED = "Skipped AI review"
 # Require corroborating language before accepting the model's negotiable flag.
 _NEGOTIABLE = re.compile(
     r"(?<!non-)(?<!non )(?<!not )negotiable|negotiated|open to negotiation|commensurate"
@@ -82,33 +82,6 @@ class Blocker(StrictModel):
     evidence: str = Field(min_length=1, max_length=1000)
 
 
-class Pay(StrictModel):
-    minimum: float | None = Field(ge=0, allow_inf_nan=False)
-    maximum: float | None = Field(ge=0, allow_inf_nan=False)
-    scheduled_raise_to: float | None = Field(gt=0, allow_inf_nan=False)
-    currency: str | None
-    unit: Literal["hourly", "weekly", "biweekly", "semimonthly", "monthly", "annual", "unknown"]
-    weekly_hours: float | None = Field(gt=0, le=168, allow_inf_nan=False)
-    max_weekly_hours: float | None = Field(gt=0, le=168, allow_inf_nan=False)
-    negotiable: bool
-
-    @model_validator(mode="after")
-    def valid_range(self) -> Self:
-        if self.minimum is not None and self.maximum is not None and self.minimum > self.maximum:
-            raise ValueError("Pay minimum exceeds maximum")
-        if self.weekly_hours is not None and self.max_weekly_hours is not None and self.weekly_hours > self.max_weekly_hours:
-            raise ValueError("Invalid weekly hours range")
-        return self
-
-    @property
-    def screen_hours(self) -> float:
-        return self.max_weekly_hours or self.weekly_hours or 40
-
-    @property
-    def ranking_hours(self) -> float:
-        return self.weekly_hours or min(37.5, self.screen_hours)
-
-
 class Progression(StrictModel):
     level: Literal["practice", "ownership"]
     duty: str = Field(pattern=r"\w")
@@ -136,10 +109,14 @@ class AIFields(StrictModel):
     notes: str
     decision: Decision
     category: Category
+    salary: str | None = Field(default=None, exclude=True)  # Derived for SQLite-backed rows only.
 
     def cells(self) -> dict[str, str | int]:
-        return {"AI Reviewed At": self.reviewed_at, "AI Score": self.score, "AI Notes": self.notes,
-                "AI Decision": self.decision, "AI Category": self.category}
+        cells: dict[str, str | int] = {"AI Reviewed At": self.reviewed_at, "AI Score": self.score,
+                                       "AI Notes": self.notes, "AI Decision": self.decision, "AI Category": self.category}
+        if self.salary is not None:
+            cells["Salary"] = self.salary
+        return cells
 
 
 class Failure(StrictModel):
@@ -634,7 +611,10 @@ def finalize(result: Judgment, target: ReviewJob, canonical: ReviewJob) -> AIFie
     if target.job_id != canonical.job_id:
         notes = f"Duplicate of {canonical.job_id}. " + notes
     return AIFields(reviewed_at=datetime.now(ZoneInfo("America/Winnipeg")).isoformat(timespec="seconds"),
-                    score=score, notes=notes, decision=decision, category=category)
+                    score=score, notes=notes, decision=decision, category=category,
+                    salary=display_salary(target.values["Salary"], None if result.notes.startswith(SKIPPED) else result.pay,
+                                          result.conflicting_pay)
+                    if target.sheet_input is not None else None)
 
 
 def save_result(store: Store, job: ReviewJob, fingerprint: str, policy: str,
@@ -646,7 +626,7 @@ def save_result(store: Store, job: ReviewJob, fingerprint: str, policy: str,
     store.commit()
 
 
-def locate_job(ws: ReviewSheet, job: ReviewJob) -> tuple[dict[str, int], int]:
+def locate_job(ws: ReviewSheet, job: ReviewJob, *, published_salary: str | None = None) -> tuple[dict[str, int], int]:
     """Refresh headers and IDs for every row; reject changed or closed inputs."""
     columns = {name: index for index, name in enumerate(ws.row_values(1)) if name}
     for name in INPUT_COLUMNS + AI_COLUMNS:
@@ -664,17 +644,19 @@ def locate_job(ws: ReviewSheet, job: ReviewJob) -> tuple[dict[str, int], int]:
     for name, original in (job.sheet_input or job_input(job)).items():
         index = columns.get(name)
         current = row[index] if index is not None and index < len(row) else ""
+        if name == "Salary" and current == published_salary:
+            continue
         if current != original:
             raise ChangedRow(f"Job {job.job_id} changed during review: {name}")
     return columns, row_number
 
 
 def write_fields(ws: ReviewSheet, job: ReviewJob, fields: AIFields) -> None:
-    columns, row_number = locate_job(ws, job)
+    columns, row_number = locate_job(ws, job, published_salary=fields.salary)
     ws.worksheet.batch_update([{"range": rowcol_to_a1(row_number, columns[name] + 1), "values": [[value]]}
                                for name, value in fields.cells().items()], value_input_option=ValueInputOption.raw)
     # Refresh identity again so normal re-sorts do not make verification use old rows.
-    columns, row_number = locate_job(ws, job)
+    columns, row_number = locate_job(ws, job, published_salary=fields.salary)
     row = ws.row_values(row_number, unformatted=True)
     for name, value in fields.cells().items():
         index = columns[name]
@@ -717,6 +699,9 @@ def publish_batch(sheet: ReviewSheet, jobs: list[ReviewJob], prepared: dict[str,
     by_id = {job.job_id: job for job in verified}
     for job in jobs:
         after = by_id.get(job.job_id)
+        salary = prepared[job.job_id].salary
+        if salary is not None:
+            inputs[job.job_id]["Salary"] = salary
         if (not after or job_input(after) != inputs[job.job_id]
                 or any(after.values[k] != str(v) for k, v in prepared[job.job_id].cells().items())):
             raise RuntimeError(f"Batch review write could not be verified for {job.job_id}")
@@ -726,7 +711,7 @@ def publish_batch(sheet: ReviewSheet, jobs: list[ReviewJob], prepared: dict[str,
 def review_rows(store: Store, ws: gspread.Worksheet, config: ReviewConfig, *, dry_run: bool = False,
                 job_id: str | None = None, limit: int | None = None,
                 judge: Callable[[ReviewJob, list[ReviewJob], ReviewConfig], Judgment] = run_model) -> ReviewReport:
-    """Prepare and persist judgments before writing the five AI cells for each job."""
+    """Prepare and persist judgments before publishing the AI cells and salary display."""
     if store.sheet_rebuild_pending():
         raise RuntimeError("Finish the interrupted Sheet sync before reviewing jobs")
     report = ReviewReport()
