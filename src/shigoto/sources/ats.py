@@ -56,13 +56,19 @@ def greenhouse_board(board: SlugBoard) -> list[Job]:
         try:
             if not j["id"]:
                 raise ValueError("missing posting ID")
+            location = clean((j.get("location") or {}).get("name"))
+            # Riverside lists its North York plant by street alone, including on QA roles.
+            if board.slug == "riversidenaturalfoodsltd" and location.casefold() in {
+                "2233 sheppard ave w", "2233 sheppard avenue west",
+            }:
+                location += ", Toronto, ON"
             jobs.append(Job(
                 source="greenhouse",
                 source_id=f"{board.slug}:{j['id']}",
                 url=j.get("absolute_url") or "",
                 title=clean(j.get("title")),
                 company=board.name,
-                location=clean((j.get("location") or {}).get("name")),
+                location=location,
                 description=html_to_text(j.get("content") or ""),
                 posted_date=parse_date(j.get("first_published") or j.get("updated_at")),
             ))
@@ -168,9 +174,9 @@ class SmartRecruitersSource:
 
     def _search(self, company: str, term: str) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
-        for page in range(self.MAX_PAGES):
+        for _ in range(self.MAX_PAGES):
             data = _session.get_json(f"{self.API}/{company}/postings",
-                                     params={"q": term, "country": "ca", "limit": 100, "offset": page * 100})
+                                     params={"q": term, "country": "ca", "limit": 100, "offset": len(results)})
             content = data.get("content", [])
             results.extend(content)
             if len(results) >= data.get("totalFound", 0) or not content:

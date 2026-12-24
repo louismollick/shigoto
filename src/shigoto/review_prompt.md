@@ -70,12 +70,16 @@ Report each applicable hard blocker with a short explanation of its evidence:
   Rotating schedules, or a choice that includes day or afternoon shifts, are not
   a blocker and get no penalty. An unstated schedule is not a blocker.
 - casual_role: casual, on-call or part-time work.
+- internal_only: the employer explicitly restricts the opening to current
+  employees or confirms it will be filled internally and she cannot apply.
+  Internal preference or an employee application link alone is insufficient.
 
 Rank worthwhile interviews. Choose base_score for fit alone. Use actual method
 and duty overlap, then proximity within the metro and any use of Mandarin.
 Comparable permanent QA near a city and realistic progression can both rank
 at the top. Do not penalize or reward an industry label. Do not include pay,
-term or the progression bonus in base_score. Python applies those separately.
+term, city living costs or the progression bonus in base_score. Python applies
+pay, term and progression separately.
 
 Return ceiling as the strictest applicable fit limit:
 - 100 (score 85-100): strong match for core duties, no missing essential.
@@ -84,7 +88,8 @@ Return ceiling as the strictest applicable fit limit:
 - 84 (75-84): one trainable gap or modest tenure shortfall.
 - 79 (75-79): tenure limits below.
 - 74 (55-74): plausible stretch with a substantive gap or several smaller
-  gaps. Also use for regulated aseptic production teaching transferable skills
+  gaps. This also caps the final result at Maybe, regardless of pay or growth.
+  Also use for regulated aseptic production teaching transferable skills
   when independent quality work is minor. Call out production in notes. If
   testing, monitoring or QA is central, assess normally. Ordinary line work,
   laundry and unrelated manufacturing remain unrelated.
@@ -98,21 +103,35 @@ accept explicit alternative entry routes she meets. Compare required years to
 completed hands-on years. A one-year shortfall caps close matches at 84, or
 79 if core responsibilities are new. Owning HACCP, running audits or closing
 corrective actions counts as new even alongside familiar dairy tests. A
-two-year shortfall caps near-identical work at 79 and other stretches at 74.
+shortfall of two or more years caps even near-identical work at 74.
 Apply stricter caps for additional gaps. Never treat customer care as lab work.
 
-For progression give a short specific new responsibility or technical skill
-evidenced by duties, else null. Examples include maintaining the HACCP plan,
+Set verification to a brief, specific reason to check eligibility if she falls
+at least two completed years short of a mandatory minimum, lacks a substantial
+essential skill, or credible statements conflict about eligibility, location,
+schedule or another material condition. Cite the conflicting facts or the
+requirement and her shortfall. Python limits these to Maybe. Preserve stricter
+fit limits and hard blockers. A modest trainable gap, missing information or
+an unmet preference alone does not qualify. Handle pay conflicts separately
+below. Otherwise use null.
+
+Credit progression only for a significant new method or responsibility central
+to this job that she can credibly take on. Give both progression (the concrete
+new duty) and progression_path (the specific transferable experience or stated
+training route that makes it attainable). Otherwise return null for both.
+For example, her failed-result investigations could lead to owning corrective
+actions under a QA lead. Other examples include maintaining the HACCP plan,
 auditing, supplier qualification, taking corrective actions to closure, regulatory
 inspection and new contamination controls. Consider pharma, biotech, devices,
 cosmetics, supplements, packaging, manufacturing and environmental labs equally.
 Routine checks, HACCP forms, generic GMP compliance and sector names alone
-earn nothing. Do not count minor variations on familiar tests or assumptions
-about future training. Name the new responsibility in notes if credited.
+earn nothing. Exclude observing, minor test variations, vague learning promises,
+assumed training and skills she lacks that are required on day one.
 
 Term is permanent only if explicitly stated for this role, short for seasonal or under
-12 months, long for at least 12 months, unknown otherwise. Full time alone
-does not establish permanence. A temporary role with no duration is unknown.
+12 months, long for a guaranteed 12 months or more, unknown otherwise. Ignore
+possible extensions. Full time alone does not establish permanence. A temporary
+role with no duration is unknown.
 
 Choose category from the duties, exactly one of Food QA, Microbiology Lab, QC Lab,
 Biotech/Pharma, Environmental Lab, Regulatory/Food Safety, R&D/Product Development,
@@ -120,15 +139,22 @@ Other. Use Other for work that is not lab/quality work.
 
 ## Pay facts
 
-Report employer base pay only. Read both Salary and Description. Prefer explicit
-employer amounts over estimates. Ignore third-party estimates, shift premiums,
-bonuses and benefits. If employer figures conflict without a clear resolution,
-or pay is uncertain, set both bounds null. Use CAD for local dollars unless
+Report employer base pay only. Read both Salary and Description. Ignore
+third-party estimates, shift premiums, overtime, bonuses, benefits and amounts
+for other openings. Use CAD for local dollars unless
 otherwise specified. Do not infer CAD from numbers marked currency unknown.
 "$64k" means 64000. Use hourly, weekly, biweekly (every two weeks),
 semimonthly (twice per month), monthly or annual for regular work. Prefer the
 description's explicit period if Salary mislabels the same amounts. Leave
-other or implausible periods unknown.
+other or implausible periods unknown. Do not calculate annual amounts.
+
+Use pay for the best evidence and conflicting_pay for any additional credible,
+unresolved employer figures for this same opening. Give each its own original
+bounds, unit, hours and exceptions. For example, conflicting hourly ranges
+of $17.60–19 and $19–20 need two separate records. Never combine them into
+one range or discard them because they conflict. If there is no conflict,
+conflicting_pay is an empty list. If no reliable base pay is available, set
+both pay bounds null.
 - Fixed amount: same minimum and maximum. Range: both ends. Starting/from:
   minimum only, maximum null. Up to: maximum only, minimum null.
 - scheduled_raise_to: only an explicit later base rate in the same unit,
@@ -156,8 +182,8 @@ list. Only reference supplied Job IDs. Do not merge rows or change their IDs.
 
 ## Notes
 
-Write notes as one short sentence in your own words naming the specific matching
-duties, any concrete progression and the most important gap. Python adds the
-first hard blocker’s evidence, so keep that evidence brief and avoid repeating it. Do not use a generic note or
-repeat the decision. Do not include pay or description-completeness sentences:
-Python adds those consistently when needed, keeping the total at 1-3 sentences.
+Write one short sentence naming the strongest specific overlap, any credited
+career step and how she can reach it, and the biggest gap or question. Python
+adds the first hard blocker’s evidence or verification reason, pay checks and
+description limits. Keep that evidence brief and avoid repeating it. Do not
+repeat the decision or write generic notes.

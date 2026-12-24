@@ -42,8 +42,14 @@ search_terms:
   - dairy
   - environmental monitoring
   - FSQA
+  - IPQA
+  - traceability
+  - product trials
   - food safety technician
   - media preparation
+  - technicien de laboratoire
+  - contrôle qualité
+  - microbiologie
   - Mandarin
   - laboratory
   - quality control inspector
@@ -60,14 +66,16 @@ cities:
     aliases: [Mississauga, Brampton, Markham, Vaughan, Richmond Hill, Etobicoke, Scarborough, North York,
               Oakville, Concord, Woodbridge, Pickering, Ajax, Milton, Bolton, Newmarket, Aurora, Burlington,
               Hamilton, Stoney Creek, Ancaster, Oshawa, Whitby, Georgetown, Halton Hills, Stouffville,
-              Whitchurch-Stouffville, Caledon, Thornhill, King City, Bowmanville, Bradford, Bradford West Gwillimbury]
+              Whitchurch-Stouffville, Caledon, Thornhill, King City, Bowmanville, Bradford, Bradford West Gwillimbury,
+              Rexdale, Waterdown]
   - name: Vancouver
     jobspy_location: Vancouver, BC
     aliases: [Burnaby, Surrey, Richmond, Coquitlam, Port Coquitlam, New Westminster, Delta, North Vancouver,
-              Langley, Abbotsford, Maple Ridge, Pitt Meadows, White Rock, Port Moody, Cloverdale, Mission]
+              Langley, Abbotsford, Maple Ridge, Pitt Meadows, White Rock, Port Moody, Cloverdale, Mission, Aldergrove]
   - name: Ottawa
     jobspy_location: Ottawa, ON
-    aliases: [Kanata, Nepean, Orleans, Gloucester, Stittsville, Carleton Place, Kemptville, Arnprior, Rockland]
+    aliases: [Kanata, Nepean, Orleans, Gloucester, Stittsville, Carleton Place, Kemptville, Arnprior, Rockland,
+              Winchester, Gatineau]
 
 # Over an hour from every target city. JobSpy labels these with the searched city, so a location
 # made up only of them is rejected. Codex rejected all 129 reviewed jobs here (Nov 2026). Keep in
@@ -91,11 +99,12 @@ jobspy:
   - site: linkedin
     query_groups:
       - [food safety, quality assurance technician, QA technician, QC technician, quality technician,
-         quality control technician, FSQA, HACCP, SQF, food technologist]
+         quality control technician, FSQA, HACCP, SQF, food technologist, FSQR, IPQA, sanitation verification]
       - [microbiology, microbiologist, laboratory technician, lab technician, laboratory analyst,
-         laboratory assistant, media preparation]
+         laboratory assistant, media preparation, media prep, sample preparation, bioburden, sterility]
       - [QC analyst, quality control analyst, chemistry technician, analytical chemist,
-         environmental laboratory, environmental monitoring, quality associate, aseptic filling]
+         environmental laboratory, environmental monitoring, quality associate, aseptic filling,
+         product release, shelf life, pilot plant technician]
     rotate_groups: true
     use_proxy: true
     results_wanted: 50
@@ -145,7 +154,10 @@ title_keywords: [microbiolog*, laborator*, lab, quality, QA, QC, FSQA, HACCP, fo
                  baking technolog*, beverage technolog*, regulatory affairs coordinator, sanitation facilities coordinator,
                  clean room, cleanroom, aseptic process*, aseptic filling, sanitation compliance,
                  regulatory affairs associate, food regulatory, CAPA, QAIP, contamination control,
-                 bioburden, batch release,
+                 bioburden, batch release, product release, IPQA, media prep*, traceability,
+                 sanitation verification, deviation investigat*, product trial*, plant trial*, packaging trial*,
+                 shelf life, shelf-life, pilot plant, sensory tech*, sensory evaluat*, food specification*,
+                 laboratoire*, contrôle qualité, contrôle de la qualité, assurance qualité, salubrité alimentaire,
                  # Nov 2026 audit: Certified Group "Micro Tech", Cargill "FSQR Technician" and a ministry
                  # "Bioassay Technologist" were open fits dropped on title.
                  micro tech*, FSQR, FSQ, bioassay*]
@@ -162,6 +174,8 @@ exclude_title_keywords: [software, SDET, tester, game, games, QA automation, tes
                          technical support, tech support, sales, account management, account executive,
                          account representative,
                          student, co-op, intern, internship, casual, part time, part-time,
+                         temps partiel, étudiant*, stagiaire*, superviseur*, directeur*, directrice*, gestionnaire*,
+                         technologue de laboratoire médical, adjoint administratif, adjointe administrative,
                          data scientist, research scientist, postdoc*, post-doc*, professor, lecturer,
                          research chair, instructor*, tutor, tutors, electrical, automotive, aerospace, welding,
                          systems testing, system testing, business analyst, financial analyst, finance analyst,
@@ -229,6 +243,7 @@ boards:
     # 2026-11-29: P&G doesn't syndicate to Indeed; its Brantford QA Technician appeared only here.
     - {name: Procter & Gamble, url: "https://pg.wd5.myworkdayjobs.com/1000"}
   greenhouse:
+    - {name: Riverside Natural Foods, slug: riversidenaturalfoodsltd}
     - {name: HelloFresh, slug: hellofresh}
     - {name: AbCellera, slug: abcellera}
     - {name: Aspect Biosystems, slug: aspectbiosystems}
@@ -238,6 +253,7 @@ boards:
   ashby:
     - {name: Nomic, slug: nomic}
   smartrecruiters:
+    - {name: Maple Leaf Foods, slug: MapleLeafFoodsInc}
     - {name: Eurofins, slug: Eurofins}
     - {name: SGS, slug: SGS}
 

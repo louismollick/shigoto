@@ -7,9 +7,14 @@ that no other source already described, capped per run and spaced out (see enric
 
 from __future__ import annotations
 
+import json
+from typing import Callable
+from urllib.parse import parse_qs, urlsplit
+
 import requests
 from bs4 import BeautifulSoup
 
+from shigoto.employer import external_apply_url, url_host
 from shigoto.http import PoliteSession, RateLimited, proxy_url
 from shigoto.models import Liveness
 from shigoto.text import html_to_text
@@ -30,10 +35,26 @@ def posting_url(source_id: str) -> str:
     return f"https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/{linkedin_job_id(source_id)}"
 
 
-def fetch_description(source_id: str) -> tuple[str, str]:
+def application_link(soup: BeautifulSoup) -> str:
+    """Read only the posting's apply target, never unrelated links in its body."""
+    if code := soup.select_one("code#applyUrl"):
+        try:
+            url = json.loads(str(code.string))
+        except ValueError:
+            return ""
+        if isinstance(url, str):
+            if url_host(url) in {"www.linkedin.com", "linkedin.com"} and urlsplit(url).path == "/jobs/view/externalApply/":
+                url = parse_qs(urlsplit(url).query).get("url", [""])[0]
+            return external_apply_url(url)
+    return ""
+
+
+def fetch_description(source_id: str, on_link: Callable[[str], None] | None = None) -> tuple[str, str]:
     """Return (description, salary). Salary is LinkedIn's "Base pay range" box, which sits
     outside the description, e.g. "CA$20.55/hr - CA$26.00/hr"; empty when not shown."""
     soup = BeautifulSoup(_session.get_text(posting_url(source_id)), "html.parser")
+    if on_link and (link := application_link(soup)):
+        on_link(link)
     block = soup.select_one(".show-more-less-html__markup")
     pay = soup.select_one(".compensation__salary")
     return (html_to_text(str(block)) if block else "", pay.get_text(" ", strip=True) if pay else "")

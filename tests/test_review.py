@@ -20,8 +20,8 @@ from shigoto.db import Store
 from shigoto.models import Job
 from shigoto.review import (
     PROMPT, Blocker, Judgment, Pay, ReviewerUnavailable, ReviewJob, ReviewReport, ReviewSheet, WITHHELD,
-    job_data, finalize, needs_review, policy_hash, read_jobs, review_rows, rule_judgment, run_claude, run_codex,
-    timestamp,
+    job_data, finalize, needs_review, pay_adjustment, policy_hash, read_jobs, review_rows, rule_judgment,
+    run_claude, run_codex, timestamp,
 )
 from shigoto.sheets import AI_COLUMNS
 
@@ -53,6 +53,7 @@ def judgment(job_id: str = "one", **changes: object) -> Judgment:
     data: dict[str, object] = {"canonical_job_id": job_id, "duplicate_job_ids": [], "base_score": 89,
                               "blockers": [], "category": "Food QA",
                               "ceiling": 100, "term": "unknown", "progression": None,
+                              "progression_path": None, "verification": None, "conflicting_pay": [],
                               "notes": "Food sampling and QC records fit her Saputo role.",
                               "pay": annual(58000, 58000)}
     data.update(changes)
@@ -131,11 +132,14 @@ def test_legacy_reviews_reset_once_per_policy_and_input(tmp_path: Path) -> None:
 
     assert run(store, sheet, judge=judge).reviewed == 1
     assert run(store, sheet, judge=judge).reviewed == 0
+    with patch("shigoto.review.PROMPT", PROMPT + "\nRevised evidence rules."):
+        assert run(store, sheet, judge=judge).reviewed == 1
+        assert run(store, sheet, judge=judge).reviewed == 0
     assert run(store, sheet, ReviewConfig(model="other-model"), judge=judge).reviewed == 1
     sheet.rows[1][HEADERS.index("Salary")] = "$65,000 CAD/year"
     sheet.rows[1][HEADERS.index("Updated At")] = "2099-01-01T00:00:00-05:00"
     assert run(store, sheet, ReviewConfig(model="other-model"), judge=judge).reviewed == 1
-    assert len(calls) == 3
+    assert len(calls) == 4
 
 
 def test_published_rejection_immediately_stops_closure_requests(tmp_path: Path) -> None:
@@ -188,8 +192,8 @@ def test_duplicate_job_ids_stop_without_writes(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(("score", "pay", "expected_score", "decision"), [
-    (89, 60000, 91, "Recommend"), (79, 50000, 54, "Reject"), (57, 45000, 54, "Reject"),
-    (50, 45000, 50, "Reject"), (75, 55000, 75, "Recommend"),
+    (89, 60000, 78, "Recommend"), (79, 50000, 54, "Reject"), (57, 45000, 54, "Reject"),
+    (50, 45000, 50, "Reject"), (75, 55000, 68, "Maybe"),
     # A confirmed below-floor ceiling stays below the floor, even within 5%.
     (96, 54080, 54, "Reject"), (96, 52250, 54, "Reject"), (96, 52249, 54, "Reject"),
 ])
@@ -202,11 +206,11 @@ def test_pay_floor(score: int, pay: int, expected_score: int, decision: str) -> 
 
 
 @pytest.mark.parametrize(("unit", "amount", "hours", "expected"), [
-    ("hourly", 29, 36, 54), ("hourly", 29, 40, 91), ("hourly", 29, None, 89),
+    ("hourly", 29, 36, 54), ("hourly", 29, 40, 78), ("hourly", 29, None, 78),
     ("hourly", 26, None, 74), ("hourly", 26, 40, 54), ("hourly", 19, None, 54),
-    ("hourly", 37, None, 89), ("hourly", 2, None, 89), ("unknown", 23.25, None, 89),
-    ("biweekly", 2914, None, 91), ("semimonthly", 2500, None, 91),
-    ("hourly", 25, 43, 89), ("weekly", 1000, None, 54), ("monthly", 3900, None, 54), ("monthly", 5000, None, 91),
+    ("hourly", 37, None, 83), ("hourly", 2, None, 75), ("unknown", 23.25, None, 75),
+    ("biweekly", 2914, None, 83), ("semimonthly", 2500, None, 78),
+    ("hourly", 25, 43, 75), ("weekly", 1000, None, 54), ("monthly", 3900, None, 54), ("monthly", 5000, None, 78),
 ])
 def test_paid_hours_and_periods(unit: str, amount: float, hours: float | None, expected: int) -> None:
     _, [job] = read_jobs(Worksheet([record()]).rows, ReviewReport())
@@ -219,9 +223,9 @@ def test_paid_hours_and_periods(unit: str, amount: float, hours: float | None, e
 
 
 @pytest.mark.parametrize(("low", "high", "expected"), [
-    (59900, 59900, 89), (60000, 60000, 91), (60000, None, 91), (65000, 80000, 91),
-    (50000, 80000, 89), (None, 80000, 89), (None, 54999, 54), (54000, None, 74),
-    (52250, None, 74), (52249, None, 54), (55000, None, 89),
+    (59900, 59900, 77), (60000, 60000, 78), (60000, None, 78), (65000, 80000, 81),
+    (50000, 80000, 78), (None, 80000, 75), (None, 54999, 54), (54000, None, 74),
+    (52250, None, 74), (52249, None, 54), (55000, None, 75),
 ])
 def test_bounds(low: float | None, high: float | None, expected: int) -> None:
     _, [job] = read_jobs(Worksheet([record()]).rows, ReviewReport())
@@ -229,35 +233,123 @@ def test_bounds(low: float | None, high: float | None, expected: int) -> None:
     assert finalize(judgment(pay=pay), job, job).score == expected
 
 
-@pytest.mark.parametrize(("base", "ceiling", "expected"), [
-    (90, 100, 97), (95, 100, 100), (81, 100, 84), (78, 79, 79), (90, 74, 74),
-    (72, 100, 74), (52, 100, 52), (92, 54, 54),
+@pytest.mark.parametrize(("low", "high", "points"), [
+    (None, None, -2.5), (None, 95000, -2.5), (55000, 55000, -2.5), (59900, 59900, -0.05),
+    (60000, 60000, 0), (60750, None, 0.25), (84000, None, 8), (95000, 95000, 8),
+    (35000, 59000, -8), (50000, 62000, -3), (50000, 64999, -2.5 - 1 / 6000),
+    (50000, 65000, -2.5), (53000, 83000, 1), (53000, 125000, 1),
 ])
-def test_progression_and_stability_cannot_buy_fit(base: int, ceiling: int, expected: int) -> None:
+def test_pay_curve_never_caps_a_viable_range(low: float | None, high: float | None, points: float) -> None:
+    adjustment, cap, _ = pay_adjustment(annual(low, high), False)
+    assert adjustment == pytest.approx(points) and cap == 100
+
+
+@pytest.mark.parametrize(("fit", "low", "high", "term", "growth", "expected"), [
+    (88, 50000, 62000, "unknown", True, 79), (84, 60000, 60000, "unknown", False, 75),
+    (83, 44800, 56000, "unknown", True, 74), (83, 60000, 60000, "unknown", False, 75),
+    (83, 59999, 59999, "unknown", False, 74), (85, 60000, 60000, "unknown", True, 81),
+    (85, 75000, 75000, "unknown", False, 81), (80, 85000, 85000, "permanent", False, 84),
+    (95, 55000, 55000, "permanent", False, 81), (84, 60000, 60000, "short", False, 69),
+    (100, 85000, 85000, "short", True, 74), (55, 35000, 59000, "short", False, 55),
+    (54, 95000, 95000, "permanent", True, 54), (66, 95000, 95000, "permanent", True, 74),
+    (67, 95000, 95000, "permanent", True, 75), (100, 95000, 95000, "permanent", True, 99),
+])
+def test_score_boundaries(fit: int, low: int, high: int, term: str, growth: bool, expected: int) -> None:
+    _, [job] = read_jobs(Worksheet([record()]).rows, ReviewReport())
+    result = judgment(base_score=fit, pay=annual(low, high), term=term,
+                      progression="Close corrective actions" if growth else None,
+                      progression_path="Builds on investigating failed tests" if growth else None)
+    fields = finalize(result, job, job)
+    assert fields.score == expected
+    assert fields.decision == ("Recommend" if expected >= 75 else "Maybe" if expected >= 55 else "Reject")
+    if low < 55000 <= high:
+        assert "confirm at least $55,000" in fields.notes.lower()
+
+
+@pytest.mark.parametrize(("skill", "path"), [
+    (None, "Supervised training"), ("Supplier audits", None), (" ", "Training"), ("Supplier audits", " "),
+])
+def test_growth_needs_both_the_new_duty_and_a_credible_path(skill: str | None, path: str | None) -> None:
+    _, [job] = read_jobs(Worksheet([record()]).rows, ReviewReport())
+    result = judgment(base_score=82, pay=annual(60000, 60000), progression=skill, progression_path=path)
+    assert finalize(result, job, job).score == 74
+
+
+@pytest.mark.parametrize("reason", [
+    "Three years required, she has one", "Independent audit experience required but absent",
+    "The employer lists both daytime and fixed overnight schedules",
+])
+def test_verification_limits_even_a_strong_match_and_explains_why(reason: str) -> None:
+    _, [job] = read_jobs(Worksheet([record()]).rows, ReviewReport())
+    result = judgment(base_score=98, pay=annual(90000, 90000), verification=reason)
+    fields = finalize(result, job, job)
+    assert fields.score == 74 and reason in fields.notes
+    assert finalize(judgment(base_score=50, verification=reason), job, job).score == 50
+
+
+def test_verification_requires_evidence() -> None:
+    with pytest.raises(ValidationError):
+        judgment(verification=" ")
+
+
+def test_conflicting_hourly_ranges_both_fail_even_at_the_highest_rate() -> None:
+    _, [job] = read_jobs(Worksheet([record()]).rows, ReviewReport())
+    lower = annual(17.60, 19).model_copy(update={"unit": "hourly"})
+    higher = annual(19, 20).model_copy(update={"unit": "hourly"})
+    for primary, other in [(lower, higher), (higher, lower)]:
+        fields = finalize(judgment(pay=primary, conflicting_pay=[other]), job, job)
+        assert fields.score == 54 and "$41,600/year at 40 h/week" in fields.notes
+
+
+@pytest.mark.parametrize("alternative", [
+    annual(64000, 64000).model_copy(update={"currency": None}),
+    annual(55000, 55000), annual(53000, None), annual(48000, 48000).model_copy(update={"scheduled_raise_to": 56000}),
+    annual(26, 26).model_copy(update={"unit": "hourly"}), annual(5000, 5000).model_copy(update={"unit": "monthly"}),
+])
+def test_viable_conflicting_offer_or_exception_requires_verification(alternative: Pay) -> None:
+    _, [job] = read_jobs(Worksheet([record()]).rows, ReviewReport())
+    result = judgment(pay=annual(54999, 54999), conflicting_pay=[alternative])
+    fields = finalize(result, job, job)
+    assert fields.score == 74 and "verify conflicting base pay" in fields.notes.lower()
+
+
+def test_conflicting_high_salaries_cannot_promote_a_job() -> None:
+    _, [job] = read_jobs(Worksheet([record()]).rows, ReviewReport())
+    for fit, expected in [(80, 71), (98, 74)]:
+        result = judgment(base_score=fit, pay=annual(80000, 80000), conflicting_pay=[annual(95000, 95000)])
+        assert finalize(result, job, job).score == expected
+
+
+@pytest.mark.parametrize(("base", "ceiling", "expected"), [
+    (90, 100, 88), (95, 100, 90), (81, 100, 83), (78, 79, 82), (90, 74, 74),
+    (74, 100, 80), (72, 100, 79), (52, 100, 52), (92, 54, 54),
+])
+def test_preferences_use_fit_after_the_qualification_ceiling(base: int, ceiling: int, expected: int) -> None:
     _, [job] = read_jobs(Worksheet([record()]).rows, ReviewReport())
     result = judgment(base_score=base, ceiling=ceiling, progression="Maintain HACCP plan", term="permanent",
-                      pay=annual(65000, 65000))
+                      progression_path="Already documents HACCP checks", pay=annual(65000, 65000))
     assert finalize(result, job, job).score == expected
 
 
-@pytest.mark.parametrize(("raise_to", "score"), [(None, 54), (54000, 54), (56000, 74)])
+@pytest.mark.parametrize(("raise_to", "score"), [(None, 54), (54000, 54), (56000, 72)])
 def test_start_below_floor_needs_a_documented_raise(raise_to: float | None, score: int) -> None:
     _, [job] = read_jobs(Worksheet([record(Salary="Employer: from 49,000 CAD yearly")]).rows, ReviewReport())
     pay = Pay(minimum=49000, maximum=None, scheduled_raise_to=raise_to, currency="CAD",
               unit="annual", weekly_hours=None, negotiable=True)
     fields = finalize(judgment(pay=pay), job, job)
     assert fields.score == score
-    assert ("verify scheduled increase" in fields.notes) == (score == 74)
+    assert ("verify scheduled increase" in fields.notes) == (score >= 55)
 
 
 def test_comparable_permanent_and_growth_jobs_both_rank_high() -> None:
     _, [job] = read_jobs(Worksheet([record()]).rows, ReviewReport())
-    assert finalize(judgment(term="permanent", progression="  "), job, job).score == 91
-    assert finalize(judgment(term="long", progression="Supplier audits"), job, job).score == 92
-    assert finalize(judgment(term="short", progression="Supplier audits"), job, job).score == 74
+    assert finalize(judgment(term="permanent", progression="  "), job, job).score == 80
+    growth = judgment(term="long", progression="Supplier audits", progression_path="Supervised auditor training")
+    assert finalize(growth, job, job).score == 83
+    assert finalize(growth.model_copy(update={"term": "short"}), job, job).score == 74
 
 
-@pytest.mark.parametrize(("maximum", "expected"), [(1611.47, 89), (14999, 89), (15000, 54)])
+@pytest.mark.parametrize(("maximum", "expected"), [(1611.47, 75), (14999, 75), (15000, 54)])
 def test_implausible_annual_pay_is_treated_as_unknown(maximum: float, expected: int) -> None:
     # Job Bank listed weekly pay ("$1,362.39 to $1,611.47 annually"); Codex reported it as annual.
     _, [job] = read_jobs(Worksheet([record()]).rows, ReviewReport())
@@ -272,17 +364,17 @@ def test_only_cad_affects_ranking(currency: str | None) -> None:
     for amount in (49000, 65000):
         pay = annual(amount, amount).model_copy(update={"currency": currency})
         fields = finalize(judgment(pay=pay), job, job)
-        assert fields.score == 89 and "Verify base pay" in fields.notes
+        assert fields.score == 75 and "Verify base pay" in fields.notes
 
 
-def test_crossing_range_and_unknown_pay_have_no_penalty() -> None:
+def test_crossing_range_and_unknown_pay_require_confirmation_without_a_cap() -> None:
     _, [job] = read_jobs(Worksheet([record()]).rows, ReviewReport())
     crossing = annual(50000, 60000)
     fields = finalize(judgment(pay=crossing), job, job)
-    assert fields.score == 89 and "confirm at least" in fields.notes.lower()
+    assert fields.score == 74 and "confirm at least" in fields.notes.lower()
     unknown = Pay(minimum=None, maximum=None, currency=None, unit="unknown", weekly_hours=None,
                   scheduled_raise_to=None, negotiable=False)
-    assert finalize(judgment(pay=unknown), job, job).score == 89
+    assert finalize(judgment(pay=unknown), job, job).score == 75
 
 
 def test_hard_blocker_enforced_and_notes_timestamp_are_literal() -> None:
@@ -317,8 +409,8 @@ def test_confirmed_duplicates_share_score_and_category_but_separate_openings_do_
     report = run(Store(tmp_path / "t.db"), sheet, judge=judge)
     assert report.reviewed == 3 and len(calls) == 2
     assert sheet.rows[1][HEADERS.index("AI Notes")].startswith("Duplicate of complete.")
-    assert sheet.rows[1][HEADERS.index("AI Score")] == sheet.rows[2][HEADERS.index("AI Score")] == "89"
-    assert sheet.rows[3][HEADERS.index("AI Score")] == "78"
+    assert sheet.rows[1][HEADERS.index("AI Score")] == sheet.rows[2][HEADERS.index("AI Score")] == "77"
+    assert sheet.rows[3][HEADERS.index("AI Score")] == "71"
 
 
 def test_unknown_duplicate_reference_stays_pending(tmp_path: Path) -> None:
@@ -336,7 +428,7 @@ def test_duplicate_canonical_outside_cap_reuses_the_same_judgment_next_run(tmp_p
     assert first.reviewed == 1 and first.pending == 1
     second = run(store, sheet, config, judge=lambda *args: pytest.fail("Canonical judgment was already made"))
     assert second.reviewed == 1 and second.pending == 0
-    assert sheet.rows[1][HEADERS.index("AI Score")] == sheet.rows[2][HEADERS.index("AI Score")] == "89"
+    assert sheet.rows[1][HEADERS.index("AI Score")] == sheet.rows[2][HEADERS.index("AI Score")] == "77"
 
 
 def test_sheet_reads_are_paced_and_quota_retries_are_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -374,7 +466,7 @@ def test_conflicting_duplicate_overlap_publishes_focus_standalone(tmp_path: Path
     report = run(store, sheet, judge=judge)
     assert report.reviewed == 3 and report.pending == 0 and not report.failures
     scores = {row[HEADERS.index("Job ID")]: row[HEADERS.index("AI Score")] for row in sheet.rows[1:]}
-    assert scores == {"a": "89", "b": "89", "c": "79"}
+    assert scores == {"a": "77", "b": "77", "c": "72"}
     notes = {row[HEADERS.index("Job ID")]: row[HEADERS.index("AI Notes")] for row in sheet.rows[1:]}
     assert notes["a"].startswith("Duplicate of b.") and not notes["c"].startswith("Duplicate of")
     # The prior group keeps its saved result, and the standalone job is not re-judged.
@@ -392,7 +484,8 @@ def test_score_verification_uses_unformatted_values(tmp_path: Path) -> None:
             values = super().row_values(row, value_render_option=value_render_option)
             index = HEADERS.index("AI Score")
             if row > 1 and values[index]:
-                values[index] = f"{float(values[index]):.2f}" if value_render_option == ValueRenderOption.formatted else "89.0"
+                decimals = 2 if value_render_option == ValueRenderOption.formatted else 1
+                values[index] = f"{float(values[index]):.{decimals}f}"
             return values
 
     report = run(Store(tmp_path / "t.db"), FormattedSheet([record()]), judge=lambda *args: judgment())
@@ -409,7 +502,7 @@ def test_resort_after_judgment_writes_to_current_job_id(tmp_path: Path) -> None:
     report = run(Store(tmp_path / "t.db"), sheet, judge=judge)
     assert report.reviewed == 2 and report.recommend == report.maybe == 1
     for row in sheet.rows[1:]:
-        assert row[HEADERS.index("AI Score")] == ("88" if row[HEADERS.index("Job ID")] == "one" else "73")
+        assert row[HEADERS.index("AI Score")] == ("76" if row[HEADERS.index("Job ID")] == "one" else "69")
 
 
 def test_changed_inputs_are_not_published(tmp_path: Path) -> None:
@@ -530,7 +623,7 @@ def test_dry_run_shows_results_without_writes_or_cache_changes(tmp_path: Path) -
     sheet = Worksheet([record()])
     store = Store(tmp_path / "t.db")
     report = run(store, sheet, dry_run=True, judge=lambda *args: judgment())
-    assert report.reviewed == 0 and report.pending == 1 and report.previews["one"].score == 89
+    assert report.reviewed == 0 and report.pending == 1 and report.previews["one"].score == 77
     assert not sheet.writes and store.conn.execute("SELECT count(*) FROM ai_results").fetchone()[0] == 0
 
 
@@ -672,7 +765,7 @@ def test_negotiable_pay_caps_at_maybe(score: int, expected: int, decision: str) 
     assert ("verify offer" in fields.notes) == (decision == "Maybe")
 
 
-@pytest.mark.parametrize("code", ["too_far", "off_hours_shift", "casual_role"])
+@pytest.mark.parametrize("code", ["too_far", "off_hours_shift", "casual_role", "internal_only"])
 @pytest.mark.parametrize("negotiable", [False, True])
 def test_new_blockers_cap_after_pay(code: str, negotiable: bool) -> None:
     _, [job] = read_jobs(Worksheet([record()]).rows, ReviewReport())
@@ -882,7 +975,7 @@ def test_identical_repost_reuses_its_twins_judgment_without_codex(tmp_path: Path
     report = run(store, sheet, judge=judge)
     assert judged == ["old"] and (report.reviewed, report.skipped, report.pending) == (1, 1, 0)
     rows = {row[HEADERS.index("Job ID")]: row for row in sheet.rows[1:]}
-    assert rows["repost"][HEADERS.index("AI Score")] == rows["old"][HEADERS.index("AI Score")] == "91"
+    assert rows["repost"][HEADERS.index("AI Score")] == rows["old"][HEADERS.index("AI Score")] == "78"
     assert rows["repost"][HEADERS.index("AI Notes")] == rows["old"][HEADERS.index("AI Notes")]
     saved = Judgment.model_validate_json(store.conn.execute(
         "SELECT result FROM ai_results WHERE job_id='repost'").fetchone()["result"])
@@ -965,3 +1058,55 @@ def test_twin_published_as_a_duplicate_is_not_reused(tmp_path: Path) -> None:
 
     run(store, sheet, judge=judge)
     assert judged == ["repost"]
+
+
+def test_bulk_publish_follows_resort_and_respects_new_skip(tmp_path: Path) -> None:
+    sheet = Worksheet([record(str(i), Company=str(i)) for i in range(12)], HEADERS + ["Application Status"])
+    store = Store(tmp_path / "t.db")
+
+    def judge(job: ReviewJob, group: list[ReviewJob], config: ReviewConfig) -> Judgment:
+        if job.job_id == "0":
+            sheet.rows[1][-1] = "Skip"
+            sheet.rows[1:] = reversed(sheet.rows[1:])
+        return judgment(job.job_id, notes="For " + job.job_id)
+
+    report = run(store, sheet, judge=judge)
+    assert report.reviewed == 11 and report.pending == 0
+    assert not sheet.rows[-1][sheet.rows[0].index("AI Notes")]
+    for row in sheet.rows[1:-1]:
+        assert row[sheet.rows[0].index("AI Notes")] == "For " + row[sheet.rows[0].index("Job ID")]
+
+
+def test_bulk_publishes_only_ai_cells_and_resumes_after_uncertain_write(tmp_path: Path) -> None:
+    sheet = Worksheet([record(str(i), Company=str(i)) for i in range(12)])
+    store = Store(tmp_path / "t.db")
+    sheet.errors.append(api_error(500))
+    with pytest.raises(APIError):
+        run(store, sheet, judge=lambda j, *_: judgment(j.job_id))
+    report = run(store, sheet, judge=lambda *_: pytest.fail("lost saved results"))
+    assert report.reviewed == 12 and report.pending == 0
+    assert [len(write) for write in sheet.writes] == [60, 60]
+    assert all(row[sheet.rows[0].index("User Notes")] == "Never change this" for row in sheet.rows[1:])
+
+
+def test_review_full_sqlite_evidence_for_matching_sheet_revision(tmp_path: Path) -> None:
+    from shigoto.sheets import HEADER, job_row
+
+    store = Store(tmp_path / "t.db")
+    for number in ("123", "124"):
+        store.upsert(Job("indeed", number, "https://indeed.com/" + number, "QA Technician", "Acme", "Toronto",
+                         description="Review lab samples. " * 30 + "Salary: $60,000 annually", city="Toronto",
+                         apply_url="https://jobs.dayforcehcm.com/en-US/acme/portal/jobs/" + number),
+                     "2026-10-08T10:00:00-05:00")
+    rows = [dict(zip(HEADER, job_row(j, 50))) for j in store.visible_jobs()]
+    sheet = Worksheet(rows, HEADER)
+
+    def judge(job: ReviewJob, group: list[ReviewJob], config: ReviewConfig) -> Judgment:
+        assert len(group) == 1 and not job.limited
+        assert job.values["Description"].endswith("$60,000 annually")
+        return judgment(job.job_id)
+
+    assert run(store, sheet, judge=judge).reviewed == 2
+    for row in rows:
+        row["Updated At"] = "2026-10-02T10:00:00-05:00"
+    assert run(store, Worksheet(rows, HEADER), judge=lambda *_: pytest.fail("stale revision")).reviewed == 0

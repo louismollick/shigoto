@@ -12,25 +12,31 @@ from shigoto.models import Job, Liveness, job_from_json, job_json
 from shigoto.pipeline import reprocess
 
 
+DESCRIPTION = ("Test food samples for microbial contamination, calibrate equipment and report results. "
+               "Maintain quality records and support the food safety team. "
+               "Conduct routine environmental swabs in the production area and follow up on failed results.")
+
+
 def job(**kw: object) -> Job:
     base: dict[str, object] = dict(source="indeed", source_id="in-1", url="https://indeed/1",
                                    title="QA Technician", company="Acme", location="Toronto, ON",
-                                   city="Toronto", description="Test food.")
+                                   city="Toronto", description=DESCRIPTION)
     base.update(kw)
     return Job(**base)  # type: ignore[arg-type]
 
 
 def test_cross_source_dedupe_and_change_detection(tmp_path: Path) -> None:
     store = Store(tmp_path / "t.db")
-    assert store.upsert(job(), "t1") == "new"
-    assert store.upsert(job(), "t2") == "seen"
+    url = "https://jobs.dayforcehcm.com/en-US/acme/site/jobs/123"
+    assert store.upsert(job(apply_url=url), "t1") == "new"
+    assert store.upsert(job(apply_url=url), "t2") == "seen"
     # Same job on LinkedIn without a description: merges, doesn't blank the description.
-    assert store.upsert(job(source="linkedin", source_id="li-9", description="", company="Acme Inc."), "t2") == "seen"
+    assert store.upsert(job(apply_url=url, source="linkedin", source_id="li-9", description="", company="Acme Inc."), "t2") == "seen"
     store.commit()
     [only] = store.visible_jobs()
     assert "linkedin" in only.sources and "indeed" in only.sources
     # Non-primary source can't overwrite; primary source edit is a material change.
-    assert store.upsert(job(source="linkedin", source_id="li-9", description="Different"), "t3") == "seen"
+    assert store.upsert(job(apply_url=url, source="linkedin", source_id="li-9", description="Different"), "t3") == "seen"
     assert store.upsert(job(description="Test food. Now with nights."), "t3") == "changed"
     store.commit()
     [changed] = store.visible_jobs()
@@ -79,7 +85,7 @@ def test_detail_pay_survives_search_pay_changes(tmp_path: Path) -> None:
     store = Store(tmp_path / "t.db")
     store.upsert(job(source="linkedin", source_id="li-1", description=""), "t1")
     [saved] = store.visible_jobs()
-    store.set_description(saved.job_id, "Test food.", "t2", "CA$60,000/yr")
+    store.set_description(saved.job_id, DESCRIPTION, "t2", "CA$60,000/yr")
     store.upsert(job(salary="Employer: 65,000 CAD yearly"), "t3")
     assert store.visible_jobs()[0].salary == "CA$60,000/yr | Employer: 65,000 CAD yearly"
     store.upsert(job(salary=""), "t4")
@@ -673,7 +679,7 @@ def test_merge_duplicates_keeps_reviewer_work_and_open_status(tmp_path: Path) ->
     assert store.merge_duplicates("2026-10-04T00:00:00+00:00") == 0
     [kept] = store.visible_jobs()
     assert kept.job_id == applied and kept.status == "" and kept.first_seen == "2026-10-01T00:00:00+00:00"
-    assert kept.description == "Test food." and kept.salary == "$60,000" and "indeed" in kept.sources
+    assert kept.description == DESCRIPTION and kept.salary == "$60,000" and "indeed" in kept.sources
     assert store.reviews() == {applied: {"AI Score": "90", "Application Status": "Applied",
                                          "User Notes": "Sent CV\nOlder note"}}
     assert store.conn.execute("SELECT count(*) FROM ai_results").fetchone()[0] == 0
@@ -796,3 +802,79 @@ def test_replay_recovers_only_unambiguous_smartrecruiters_ranges(tmp_path: Path)
     }
     store.upsert(replace(old, salary=""), "t2")
     assert next(j.salary for j in store.visible_jobs() if j.title == old.title) == ""
+
+
+def test_defer_title_only_matches_until_both_descriptions_agree(tmp_path: Path) -> None:
+    store = Store(tmp_path / "jobs.db")
+    text = "Microbial testing and product release. " * 8
+    first = job(description=text, salary="Employer: 62,000 CAD yearly")
+    store.upsert(first, "t1")
+    store.upsert(job(source="linkedin", source_id="li-1", description=""), "t2")
+    old, new = store.visible_jobs()
+    assert new.salary == "" and store.merge_duplicates("t2") == 0
+    store.set_description(new.job_id, text + " Weekends only.", "t3")
+    assert store.merge_duplicates("t3") == 0
+    store.set_description(new.job_id, text.lower(), "t4")
+    assert store.merge_duplicates("t4") == 1
+    assert store.visible_jobs()[0].job_id == old.job_id
+
+
+@pytest.mark.parametrize("difference", [
+    {"location": "Mississauga, ON"}, {"job_type": "temporary"}, {"description": "Work the night shift"},
+])
+def test_same_requisition_cannot_override_site_term_or_shift(tmp_path: Path, difference: dict[str, str]) -> None:
+    store = Store(tmp_path / "jobs.db")
+    first = job(job_type="permanent", description="Work the day shift", apply_url=WORKDAY)
+    store.upsert(first, "t1")
+    store.upsert(replace(first, source_id="in-2", **difference), "t2")  # type: ignore[arg-type]
+    assert store.merge_duplicates("t3") == 0
+    assert len(store.visible_jobs()) == 2
+
+
+def test_recover_pay_on_later_description_without_reusing_stale_pay(tmp_path: Path) -> None:
+    store = Store(tmp_path / "jobs.db")
+    store.upsert(job(description=""), "t1")
+    [saved] = store.visible_jobs()
+    store.set_description(saved.job_id, "Salary: $60,000 to $72,000 annually", "t2")
+    [updated] = store.visible_jobs()
+    assert updated.salary == "Description: 60,000 - 72,000 CAD yearly"
+    store.upsert(job(description="$5,250 per year tuition assistance. Premium $2/hour."), "t3")
+    assert not store.visible_jobs()[0].salary
+
+
+def test_cross_board_markdown_and_province_spelling_match_but_rates_stay_distinct(tmp_path: Path) -> None:
+    store = Store(tmp_path / "jobs.db")
+    store.upsert(job(description=DESCRIPTION + " **Shift rate:** $25.50/hour"), "t1")
+    store.upsert(job(source="jobbank", source_id="jb-1", location="Toronto (ON)",
+                     description=DESCRIPTION + " Shift rate: $25.50/hour"), "t2")
+    store.upsert(job(source="linkedin", source_id="li-1",
+                     description=DESCRIPTION + " Shift rate: $2550/hour"), "t3")
+    assert len(store.visible_jobs()) == 2
+    assert len(store.visible_jobs()[0].sources.splitlines()) == 2
+
+
+def test_reused_template_another_month_does_not_inherit_application(tmp_path: Path) -> None:
+    store = Store(tmp_path / 'jobs.db')
+    store.upsert(job(posted_date=date(2026, 10, 4)), 't1')
+    [first] = store.visible_jobs()
+    store.backup_reviews(['Application Status'], {first.job_id: {'Application Status': 'Applied'}}, 't1')
+    store.upsert(job(source='linkedin', source_id='li-2', posted_date=date(2026, 12, 4)), 't2')
+    assert store.merge_duplicates('t3') == 0
+    assert len(store.visible_jobs()) == 2 and list(store.reviews()) == [first.job_id]
+
+
+def test_ignore_legacy_pay_extracted_from_unrelated_hours_heading(tmp_path: Path) -> None:
+    store = Store(tmp_path / "jobs.db")
+    store.upsert(job(description="Salary: Payband 10, $92,900 to $109,265\n\nHOURS PER WEEK: 37.5 hours",
+                     salary="92,900 - 109,265 CAD hourly"), "t1")
+    assert store.visible_jobs()[0].salary == ""
+
+
+@pytest.mark.parametrize("text,old,expected", [
+    ("On-site: 5 days\nRate: $50,000/yr", "50,000 CAD daily", "Description: 50,000 CAD yearly"),
+    ("Salary: $44.500 to $56,110 per hour", "56,110 CAD hourly", ""),
+])
+def test_correct_legacy_salary_units(tmp_path: Path, text: str, old: str, expected: str) -> None:
+    store = Store(tmp_path / "jobs.db")
+    store.upsert(job(description=text, salary=old), "t1")
+    assert store.visible_jobs()[0].salary == expected

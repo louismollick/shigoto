@@ -474,3 +474,80 @@ def test_ziprecruiter_challenge_stops_remaining_postings(store: Store, monkeypat
     assert factory.call_count == 1
     attempted = {r['job_id']: r['description_attempted_at'] for r in store.conn.execute('SELECT * FROM jobs')}
     assert attempted[first] and attempted[second] is None
+
+
+def test_linkedin_detail_retains_apply_link_and_text_by_source(store: Store, monkeypatch: MonkeyPatch) -> None:
+    from shigoto.sources import linkedin_detail
+
+    link = 'https://jobs.dayforcehcm.com/en-US/acme/portal/jobs/123'
+    page = (f'<code id="applyUrl"><!--"{link}"--></code>'
+            '<div class="show-more-less-html__markup">Perform tests. Salary: $65,000 annually</div>')
+    monkeypatch.setattr(linkedin_detail._session, 'get_text', lambda url: page)
+    add_job(store, 'linkedin', 'li-55')
+    config = Config.model_validate({'search_terms': [], 'cities': [], 'title_keywords': [], 'sheet': {}})
+    assert enrich.enrich_descriptions(store, config)['described_linkedin'] == 1
+    [job] = store.visible_jobs()
+    assert job.url == link and job.salary == 'Description: 65,000 CAD yearly'
+    assert store.conn.execute("SELECT description FROM source_details WHERE source_id='li-55'").fetchone()[0] == job.description
+
+
+def test_employer_evidence_survives_search_retry_and_replay_but_not_changed_url(
+        store: Store, monkeypatch: MonkeyPatch) -> None:
+    from shigoto.employer_detail import Detail
+
+    url = 'https://jobs.dayforcehcm.com/en-US/acme/portal/jobs/123'
+    listing = Job('indeed', 'in-1', 'https://ca.indeed.com/1', 'QA Technician', 'Acme', 'Toronto',
+                  description='Test samples.', city='Toronto', apply_url=url)
+    store.upsert(listing, NOW)
+    fetch = Mock(side_effect=[Detail('ok', 'Test samples on weekdays.', 'Employer: 60,000 CAD yearly'),
+                              Detail('retry')])
+    monkeypatch.setattr('shigoto.employer_detail.fetch', fetch)
+    assert enrich.enrich_employers(store) == {'employer_ok': 1}
+    [saved] = store.visible_jobs()
+    assert saved.salary == 'Employer: 60,000 CAD yearly'
+    assert saved.description == 'Test samples on weekdays.'
+    assert enrich.enrich_employers(store) == {}
+    listing.description = 'Stale aggregator copy'
+    listing.salary = 'Estimate: 40,000 CAD yearly'
+    assert store.upsert(listing, 't2', seen=False) == 'seen'
+    assert store.visible_jobs() == [saved]
+    store.conn.execute("UPDATE employer_details SET checked_at='2020-01-01T00:00:00+00:00'")
+    assert enrich.enrich_employers(store) == {'employer_retry': 1}
+    assert store.visible_jobs() == [saved]
+    store.record_apply_url('indeed', 'in-1', url + '4')
+    [changed] = store.visible_jobs()
+    assert changed.description == listing.description and changed.salary == listing.salary
+    assert changed.content_hash != saved.content_hash
+
+
+def test_expired_evidence_falls_back_after_parser_crash(store: Store, monkeypatch: MonkeyPatch) -> None:
+    from shigoto.employer_detail import Detail
+
+    url = 'https://jobs.dayforcehcm.com/en-US/acme/portal/jobs/123'
+    store.upsert(Job('indeed', 'in-1', 'https://ca.indeed.com/1', 'QA Technician', 'Acme', 'Toronto',
+                     description='Test samples.', city='Toronto', apply_url=url), NOW)
+    fetch = Mock(side_effect=[Detail('ok', 'Verified copy.', 'Employer: 60,000 CAD yearly'), ValueError('bad page')])
+    monkeypatch.setattr('shigoto.employer_detail.fetch', fetch)
+    enrich.enrich_employers(store)
+    store.conn.execute("UPDATE employer_details SET checked_at='2020-01-01T00:00:00+00:00',verified_at='2020-01-01'")
+    assert enrich.enrich_employers(store) == {'employer_retry': 1}
+    enrich.enrich_employers(store)
+    [job] = store.visible_jobs()
+    assert job.description == 'Test samples.' and not job.salary and not job.status
+
+
+def test_republished_dayforce_requisition_and_pay_precedence(store: Store, monkeypatch: MonkeyPatch) -> None:
+    from shigoto.employer_detail import Detail
+
+    for number in ('123', '124'):
+        url = f'https://jobs.dayforcehcm.com/en-US/acme/portal/jobs/{number}'
+        store.upsert(Job('indeed', number, 'https://ca.indeed.com/' + number, 'QA Technician', 'Acme', 'Toronto',
+                         description='Full-time work at a contract manufacturer.', city='Toronto',
+                         salary='Employer: 60,000 CAD yearly', apply_url=url), NOW)
+    assert len(store.visible_jobs()) == 2
+    fetch = Mock(return_value=Detail('ok', 'Permanent position. Weekend pay: $21 per hour.', req_id='501'))
+    monkeypatch.setattr('shigoto.employer_detail.fetch', fetch)
+    assert enrich.enrich_employers(store) == {'employer_ok': 2}
+    assert store.merge_duplicates(NOW) == 1
+    [job] = store.visible_jobs()
+    assert job.salary == 'Employer: 60,000 CAD yearly' and job.description.startswith('Permanent')

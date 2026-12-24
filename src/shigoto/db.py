@@ -1,10 +1,9 @@
 """SQLite store: the authoritative job history.
 
 `jobs` holds one row per deduplicated job; `job_sources` maps every (source, source_id)
-we've seen to its job. Postings with the same employer requisition, title and city are one job,
-even from the same source. Otherwise postings only merge across sources: two ids from the same source
-are two jobs, even with identical company/title/city. A job's fields come from its primary (first) source; other
-sources fill blanks and contribute distinct pay figures, so the content hash doesn't flip-flop between sources.
+we've seen to its job. Match compatible postings by employer requisition, or by substantial
+matching text across boards. Keep the primary listing and verified employer details separately
+so refreshing aggregator data cannot displace the better evidence.
 `content_hash` tracks edits to every field used for job-fit review. Reviewer data is backed up before
 each sheet rebuild; excluded jobs and their reviews remain here as history.
 """
@@ -24,8 +23,10 @@ from typing import Literal
 
 from shigoto.config import Config
 from shigoto.employer import conflicts, employer_link, external_apply_url, requisition
+from shigoto.identity import close_dates, compatible, matching_text
+from shigoto.pay import description_salary
 from shigoto.models import Job, Liveness, SourceLink, job_from_json, job_json
-from shigoto.normalize import (RejectionReason, dedupe_key, norm_title, part_time_only, title_excluded,
+from shigoto.normalize import (RejectionReason, dedupe_key, norm_company, norm_title, part_time_only, title_excluded,
                                title_matches, title_relevant, too_far)
 from shigoto.text import clean, unverified_salary
 
@@ -68,6 +69,16 @@ CREATE TABLE IF NOT EXISTS job_sources (
     PRIMARY KEY (source, source_id)
 );
 CREATE INDEX IF NOT EXISTS job_sources_job ON job_sources(job_id);
+CREATE TABLE IF NOT EXISTS source_details (
+    source TEXT NOT NULL, source_id TEXT NOT NULL, description TEXT NOT NULL,
+    salary TEXT NOT NULL, checked_at TEXT NOT NULL, PRIMARY KEY (source, source_id)
+);
+CREATE TABLE IF NOT EXISTS employer_details (
+    posting TEXT NOT NULL, title TEXT NOT NULL, url TEXT NOT NULL,
+    checked_at TEXT NOT NULL, verified_at TEXT, status TEXT NOT NULL,
+    description TEXT NOT NULL, salary TEXT NOT NULL, raw TEXT NOT NULL, req_id TEXT NOT NULL,
+    PRIMARY KEY (posting, title)
+);
 CREATE TABLE IF NOT EXISTS rejected_postings (
     source TEXT NOT NULL,
     source_id TEXT NOT NULL,
@@ -261,7 +272,7 @@ class Store:
         path.parent.mkdir(parents=True, exist_ok=True)
         # Requisition key -> job IDs, built on first use and kept current by upsert.
         self._requisitions: dict[str, set[str]] | None = None
-        self.conn = sqlite3.connect(path)
+        self.conn = sqlite3.connect(path, timeout=60)
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(SCHEMA)
         columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(jobs)")}
@@ -294,6 +305,10 @@ class Store:
                  for row in self.conn.execute("SELECT * FROM jobs")],
             )
             self.conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('content_hash_version', '3')")
+        if not self.get_meta("posting_pay_v1"):
+            for record in self.conn.execute("SELECT job_id FROM jobs WHERE description LIKE '%$%'").fetchall():
+                self.refresh_evidence(record["job_id"], now_iso())
+            self.set_meta("posting_pay_v1", "1")
         self.conn.commit()
 
     def close(self) -> None:
@@ -311,19 +326,28 @@ class Store:
         mapped = c.execute(
             "SELECT job_id, json_extract(raw, '$.salary') AS salary FROM job_sources WHERE source=? AND source_id=?",
             (job.source, job.source_id)).fetchone()
+        posted = job.posted_date.isoformat() if job.posted_date else None
         keys = source_requisitions(job.source, job.url, job.apply_url)
-        same_requisition = None if mapped else self._same_requisition(keys, job.title, job.city)
+        same_requisition = None if mapped else self._same_requisition(keys, job)
         job_id: str = mapped["job_id"] if mapped else same_requisition or make_job_id(job)
         if not mapped:
             rejected = c.execute("SELECT first_seen FROM rejected_postings WHERE source=? AND source_id=?",
                                  (job.source, job.source_id)).fetchone()
             if rejected and first_seen is None:
                 first_seen = rejected["first_seen"]
-        if not mapped and not same_requisition and (
-                c.execute("SELECT 1 FROM job_sources WHERE job_id=? AND source=?", (job_id, job.source)).fetchone()
-                or conflicts(keys, self._job_requisitions(job_id))):
-            # Same source with a different id, or another requisition in the same ATS: a separate posting.
-            job_id = make_job_id(job, distinct=True)
+        if not mapped and not same_requisition:
+            other = c.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+            text = matching_text(job.description)
+            if other and (not text or text != matching_text(other["description"])
+                          or not norm_company(job.company) or norm_company(job.company) != norm_company(other["company"])
+                          or norm_title(job.title) != norm_title(other["title"]) or job.city != other["city"]
+                          or other["closed_at"] or not close_dates(posted, other["posted_date"])
+                          or not compatible(vars(job), other)
+                          or conflicts(keys, self.job_requisitions(job_id))
+                          or c.execute("SELECT 1 FROM job_sources WHERE job_id=? AND source=?",
+                                       (job_id, job.source)).fetchone()):
+                # Company, title and metro are candidates, never proof. Wait for detail.
+                job_id = make_job_id(job, distinct=True)
         c.execute(
             """INSERT INTO job_sources (source, source_id, job_id, url, first_seen, last_seen, raw, apply_url)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -340,11 +364,10 @@ class Store:
         if self._requisitions is not None:
             for key in keys:
                 self._requisitions[key].add(job_id)
-        posted = job.posted_date.isoformat() if job.posted_date else None
         incoming = source_salary(job.source, job.salary)
         row = c.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
         if row is None:
-            h = content_hash(job.title, job.description, company=job.company, city=job.city,
+            h = self._hash(job_id, job.title, job.description, company=job.company, city=job.city,
                              location=job.location, salary=incoming, job_type=job.job_type)
             c.execute(
                 """INSERT INTO jobs (job_id, primary_source, title, company, city, location, description,
@@ -381,7 +404,7 @@ class Store:
             "job_type": (job.job_type or row["job_type"]) if primary else row["job_type"] or job.job_type,
             "city": job.city if primary else row["city"],
         }
-        h = content_hash(**merged)
+        h = self._hash(job_id, **merged)
         changed = h != row["content_hash"]
         reopen = seen and (not row["closed_by_employer"] or job.source in FULL_LISTING_SOURCES
                            or datetime.fromisoformat(now) - datetime.fromisoformat(row["closed_at"])
@@ -401,10 +424,60 @@ class Store:
         )
         return "changed" if changed else "seen"
 
+    def _verified_keys(self, keys: set[str], title: str) -> set[str]:
+        resolved = set()
+        for key in keys:
+            if key.startswith("dayforce:"):
+                row = self.conn.execute("SELECT req_id FROM employer_details WHERE posting=? AND title=?",
+                                        (key, norm_title(title))).fetchone()
+                if row and row["req_id"]:
+                    key = key.split("|")[0] + "|req-" + row["req_id"]
+            resolved.add(key)
+        return resolved
+
+    def _effective(self, job_id: str, title: str, description: str, salary: str) -> tuple[str, str]:
+        """Keep search fields as fallback. The sheet, review and hash use the same evidence."""
+        keys = self.job_requisitions(job_id)
+        if not conflicts(self._verified_keys(keys, title), set()):
+            for key in sorted(keys):
+                detail = self.conn.execute(
+                    "SELECT description, salary FROM employer_details WHERE posting=? AND title=?",
+                    (key, norm_title(title))).fetchone()
+                if detail and (detail["description"] or detail["salary"]):
+                    if description and detail["description"] and not compatible(
+                            {"description": description, "job_type": "", "location": ""},
+                            {"description": detail["description"], "job_type": "", "location": ""}):
+                        continue
+                    description = detail["description"] or description
+                    if detail["salary"]:
+                        salary = (merge_salaries(detail["salary"], salary)
+                                  if salary.startswith("Employer:") else detail["salary"])
+                    break
+        if not salary or unverified_salary(salary):
+            pay = description_salary(description, strict=True)
+            if pay:
+                salary = "Description: " + pay
+            elif re.search(r"\d,\d{3} (?:CAD|USD) hourly$", salary):
+                salary = ""  # implausible legacy extraction, retain the original text
+        return description, salary
+
+    def _hash(self, job_id: str, title: str, description: str, *, salary: str, **fields: str) -> str:
+        description, salary = self._effective(job_id, title, description, salary)
+        description = re.sub(r"(?m)^Posting expires: [^\n]+\n?", "", description).rstrip()
+        return content_hash(title, description, salary=salary, **fields)
+
+    def refresh_evidence(self, job_id: str, now: str) -> None:
+        """A changed link or employer page can change the review without a new search."""
+        row = self.conn.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+        h = self._hash(job_id, row["title"], row["description"], company=row["company"], city=row["city"],
+                       location=row["location"], salary=row["salary"], job_type=row["job_type"])
+        if h != row["content_hash"]:
+            self.conn.execute("UPDATE jobs SET content_hash=?, updated_at=? WHERE job_id=?", (h, now, job_id))
+
     def commit(self) -> None:
         self.conn.commit()
 
-    def _job_requisitions(self, job_id: str) -> set[str]:
+    def job_requisitions(self, job_id: str) -> set[str]:
         """Requisitions of a stored job's current source links."""
         return {key for row in self.conn.execute("SELECT source, url, apply_url FROM job_sources WHERE job_id=?",
                                                  (job_id,))
@@ -419,19 +492,19 @@ class Store:
                     self._requisitions[key].add(row["job_id"])
         return self._requisitions
 
-    def _same_requisition(self, keys: set[str], title: str, city: str) -> str | None:
+    def _same_requisition(self, keys: set[str], job: Job) -> str | None:
         """The oldest stored job with one of these requisitions, the same title and city, and no
         other requisition in the same ATS tenant."""
         if not keys:
             return None
         index = self._requisition_index()
         ids = sorted(set().union(*(index.get(key, set()) for key in keys)))
-        rows = self.conn.execute(f"SELECT job_id, title, city FROM jobs WHERE job_id IN ({','.join('?' * len(ids))})"
+        rows = self.conn.execute(f"SELECT * FROM jobs WHERE job_id IN ({','.join('?' * len(ids))})"
                                  " ORDER BY first_seen, job_id", ids).fetchall()
         for row in rows:
-            if (norm_title(row["title"]), row["city"]) == (norm_title(title), city):
-                current = self._job_requisitions(row["job_id"])
-                if keys & current and not conflicts(keys, current):
+            if (norm_title(row["title"]), row["city"]) == (norm_title(job.title), job.city):
+                current = self.job_requisitions(row["job_id"])
+                if keys & current and not conflicts(keys, current) and compatible(vars(job), row):
                     return str(row["job_id"])
         return None
 
@@ -459,7 +532,27 @@ class Store:
                 job_id = parent[job_id]
             return job_id
 
-        for key, ids in sorted(self._requisition_index().items()):
+        # A description often arrives after the search. Only identical text across
+        # different sources can join rows without a shared employer identifier.
+        texts: defaultdict[tuple[str, str], set[str]] = defaultdict(set)
+        sources: defaultdict[str, set[str]] = defaultdict(set)
+        for link in self.conn.execute("SELECT source, job_id FROM job_sources"):
+            sources[link["job_id"]].add(link["source"])
+        for job_id, job in jobs.items():
+            body = matching_text(job["description"])
+            company = norm_company(job["company"])
+            if body and company and not job["closed_at"] and not job["excluded_at"]:
+                texts[company, body].add(job_id)
+        # Different Dayforce posting numbers can publish the same underlying
+        # requisition. Trust that association only after reading both postings.
+        verified_ids: defaultdict[str, set[str]] = defaultdict(set)
+        for job_id, postings in keys.items():
+            keys[job_id] = self._verified_keys(postings, jobs[job_id]["title"])
+            for posting in keys[job_id]:
+                verified_ids[posting].add(job_id)
+        candidates = [(ids, True) for ids in verified_ids.values() if len(ids) > 1]
+        candidates.extend((ids, False) for ids in texts.values() if len(ids) > 1)
+        for ids, verified in candidates:
             alike: defaultdict[tuple[str, str], list[str]] = defaultdict(list)
             for job_id in sorted(ids):
                 alike[norm_title(jobs[job_id]["title"]), jobs[job_id]["city"]].append(job_id)
@@ -470,7 +563,11 @@ class Store:
                         first, other = root(earlier), root(job_id)
                         if first == other:
                             break
-                        if not conflicts(keys[first], keys[other]):
+                        if not verified and (sources[first] & sources[other] or not close_dates(
+                                jobs[first]["posted_date"], jobs[other]["posted_date"])):
+                            continue
+                        if not conflicts(keys[first], keys[other]) and compatible(jobs[first], jobs[other]):
+                            sources[first] |= sources[other]
                             parent[other] = first
                             keys[first] |= keys[other]
                             break
@@ -485,7 +582,7 @@ class Store:
             members.sort(key=lambda i: (application_rank(reviews.get(i, {})), jobs[i]["first_seen"], i))
             keeper = members[0]
             for duplicate in members[1:]:
-                log.info("merging job %s into %s: %s at %s (same requisition)", duplicate, keeper,
+                log.info("merging job %s into %s: %s at %s (matching posting)", duplicate, keeper,
                          jobs[keeper]["title"], jobs[keeper]["company"])
                 self._merge_job(jobs[keeper], jobs[duplicate], reviews, now)
                 jobs[keeper] = self.conn.execute("SELECT * FROM jobs WHERE job_id=?", (keeper,)).fetchone()
@@ -500,7 +597,8 @@ class Store:
         c, keep_id, drop_id = self.conn, keeper["job_id"], duplicate["job_id"]
         fields = {name: keeper[name] or duplicate[name] for name in ("description", "job_type")}
         fields["salary"] = merge_salaries(keeper["salary"], duplicate["salary"])
-        h = content_hash(keeper["title"], fields["description"], company=keeper["company"], city=keeper["city"],
+        c.execute("UPDATE job_sources SET job_id=? WHERE job_id=?", (keep_id, drop_id))
+        h = self._hash(keep_id, keeper["title"], fields["description"], company=keeper["company"], city=keeper["city"],
                          location=keeper["location"], salary=fields["salary"], job_type=fields["job_type"])
         # Open while either posting is: a stale closure can't hide a live posting, and closure checks
         # (which now see both postings' links) settle the job again.
@@ -522,7 +620,6 @@ class Store:
              "checked": duplicate["description_checked_at"], "closed": closed,
              "by_employer": duplicate["closed_by_employer"], "job_id": keep_id},
         )
-        c.execute("UPDATE job_sources SET job_id=? WHERE job_id=?", (keep_id, drop_id))
         if drop_id in reviews:
             reviews[keep_id] = merge_reviews(reviews.get(keep_id, {}), reviews.pop(drop_id))
             c.execute("""INSERT INTO reviews (job_id, data, updated_at) VALUES (?, ?, ?) ON CONFLICT (job_id)
@@ -595,11 +692,16 @@ class Store:
         self.conn.execute("UPDATE jobs SET description_attempted_at=? WHERE job_id=?", (now, job_id))
         self.conn.commit()
 
-    def set_description(self, job_id: str, description: str, now: str, salary: str = "") -> None:
+    def set_description(self, job_id: str, description: str, now: str, salary: str = "", *,
+                        source: str = "", source_id: str = "") -> None:
         """Store a fetched description. Detail pay can fill missing or unverified pay."""
         row = self.conn.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+        if source and description:
+            self.conn.execute(
+                """INSERT OR REPLACE INTO source_details(source,source_id,description,salary,checked_at)
+                   VALUES (?,?,?,?,?)""", (source, source_id, description, salary, now))
         salary = merge_salaries(row["salary"], salary)
-        h = content_hash(row["title"], description, company=row["company"], city=row["city"],
+        h = self._hash(job_id, row["title"], description, company=row["company"], city=row["city"],
                          location=row["location"], salary=salary, job_type=row["job_type"])
         self.conn.execute(
             """UPDATE jobs SET description=?, salary=?, description_checked_at=?, content_hash=?,
@@ -714,8 +816,13 @@ class Store:
 
     def record_apply_url(self, source: str, source_id: str, apply_url: str) -> None:
         """Replace a link's apply URL; blank means applications no longer leave the aggregator."""
-        self.conn.execute("UPDATE job_sources SET apply_url=? WHERE source=? AND source_id=?",
-                          (apply_url or None, source, source_id))
+        row = self.conn.execute("SELECT job_id,apply_url FROM job_sources WHERE source=? AND source_id=?",
+                                (source, source_id)).fetchone()
+        if row and row["apply_url"] != (apply_url or None):
+            self.conn.execute("UPDATE job_sources SET apply_url=? WHERE source=? AND source_id=?",
+                              (apply_url or None, source, source_id))
+            self._requisitions = None
+            self.refresh_evidence(row["job_id"], now_iso())
 
     def dropped_from_listing(self, link: SourceLink, now: str) -> bool:
         """The link's board answered within CLOSED_AFTER without it, so absence proves removal.
@@ -752,13 +859,14 @@ class Store:
         return [
             StoredJob(
                 job_id=r["job_id"], title=r["title"], company=r["company"], city=r["city"],
-                location=r["location"], description=r["description"], posted_date=r["posted_date"] or "",
-                salary=r["salary"], job_type=r["job_type"], url=best_url(r["url"], links.get(r["job_id"], [])),
+                location=r["location"], description=description, posted_date=r["posted_date"] or "",
+                salary=salary, job_type=r["job_type"], url=best_url(r["url"], links.get(r["job_id"], [])),
                 sources=r["sources"] or "",
                 first_seen=r["first_seen"], updated_at=r["updated_at"], content_hash=r["content_hash"],
                 status="Closed" if r["closed_at"] is not None else "",
             )
             for r in rows
+            for description, salary in [self._effective(r["job_id"], r["title"], r["description"], r["salary"])]
         ]
 
     def reevaluate_exclusions(self, config: Config, now: str) -> int:
