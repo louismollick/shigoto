@@ -28,7 +28,7 @@ from shigoto.pay import description_salary
 from shigoto.models import Job, Liveness, SourceLink, job_from_json, job_json
 from shigoto.normalize import (RejectionReason, dedupe_key, norm_company, norm_title, part_time_only, title_excluded,
                                title_matches, title_relevant, too_far)
-from shigoto.text import clean, unverified_salary
+from shigoto.text import SHARE_BOX, clean, unverified_salary
 
 log = logging.getLogger(__name__)
 
@@ -320,6 +320,13 @@ class Store:
             for record in self.conn.execute("SELECT job_id FROM jobs").fetchall():
                 self.refresh_evidence(record["job_id"], now_iso())
             self.set_meta("posting_pay_v2", "1")
+        if not self.get_meta("repost_cleanup_v1"):
+            # Saved before these were recognized. Clearing the text drops the review that judged it.
+            self.conn.execute("UPDATE job_sources SET apply_url=NULL WHERE apply_url LIKE 'https://%.whatjobs.com/%'")
+            for record in self.conn.execute("SELECT job_id FROM jobs WHERE description=?", (SHARE_BOX,)).fetchall():
+                self.conn.execute("UPDATE jobs SET description='' WHERE job_id=?", (record["job_id"],))
+                self.refresh_evidence(record["job_id"], now_iso())
+            self.set_meta("repost_cleanup_v1", "1")
         self.conn.commit()
 
     def close(self) -> None:
