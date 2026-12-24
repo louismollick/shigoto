@@ -41,7 +41,7 @@ Calgary, Toronto, Vancouver or Ottawa, including anywhere within about one hour'
 _Avoid_: Target city, location
 
 **Pay Floor**:
-$55,000 CAD a year of base pay. A confirmed maximum below it is rejected. Hourly rates use stated paid hours. Without those hours, 40 hours per week is a screen only. A screen within 5% below the floor stays Maybe at best.
+$55,000 CAD a year of base pay. A confirmed maximum below it is rejected. Rank at the low end of stated hours and check eligibility at the high end. Without stated hours use 37.5 and 40 hours per week respectively, with a 5% margin below the floor for Maybe. An offer that needs extra hours or more than the midpoint of a bounded pay range to clear the floor stays Maybe at best.
 _Avoid_: Pay preference, pay target
 
 **Negotiable**:

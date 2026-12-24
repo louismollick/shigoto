@@ -89,13 +89,30 @@ class Pay(StrictModel):
     currency: str | None
     unit: Literal["hourly", "weekly", "biweekly", "semimonthly", "monthly", "annual", "unknown"]
     weekly_hours: float | None = Field(gt=0, le=168, allow_inf_nan=False)
+    max_weekly_hours: float | None = Field(gt=0, le=168, allow_inf_nan=False)
     negotiable: bool
 
     @model_validator(mode="after")
     def valid_range(self) -> Self:
         if self.minimum is not None and self.maximum is not None and self.minimum > self.maximum:
             raise ValueError("Pay minimum exceeds maximum")
+        if self.weekly_hours is not None and self.max_weekly_hours is not None and self.weekly_hours > self.max_weekly_hours:
+            raise ValueError("Invalid weekly hours range")
         return self
+
+    @property
+    def screen_hours(self) -> float:
+        return self.max_weekly_hours or self.weekly_hours or 40
+
+    @property
+    def ranking_hours(self) -> float:
+        return self.weekly_hours or min(37.5, self.screen_hours)
+
+
+class Progression(StrictModel):
+    level: Literal["practice", "ownership"]
+    duty: str = Field(pattern=r"\w")
+    path: str = Field(pattern=r"\w")
 
 
 class Judgment(StrictModel):
@@ -103,8 +120,7 @@ class Judgment(StrictModel):
     duplicate_job_ids: list[str]
     base_score: int = Field(ge=0, le=100)
     ceiling: Literal[100, 84, 79, 74, 54]
-    progression: str | None = Field(min_length=1)
-    progression_path: str | None = Field(min_length=1)
+    progression: Progression | None
     verification: str | None = Field(pattern=r"\w", max_length=500)
     term: Literal["permanent", "short", "long", "unknown"]
     blockers: list[Blocker]
@@ -323,12 +339,13 @@ def needs_review(store: Store, job: ReviewJob, policy: str,
     return score > resolve_pay(result, canonical)[1]
 
 
-def annual_pay(pay: Pay, amount: float | None) -> float | None:
-    """Annual base or, for hourly pay without stated hours, a screening figure only."""
+def annual_pay(pay: Pay, amount: float | None, *, screen: bool = False) -> float | None:
+    """Rank using regular low hours. Give the offer its best case when checking eligibility."""
     if amount is None or pay.currency != "CAD" or (pay.unit == "hourly" and amount > 1000):
         return None
+    hours = pay.screen_hours if screen else pay.ranking_hours
     factor = {"annual": 1, "monthly": 12, "semimonthly": 24, "biweekly": 26, "weekly": 52,
-              "hourly": 52 * (pay.weekly_hours or 40)}.get(pay.unit)
+              "hourly": 52 * hours}.get(pay.unit)
     return amount * factor if factor else None
 
 
@@ -341,10 +358,10 @@ def rule_judgment(job: ReviewJob) -> Judgment | None:
     # Even structured pay can contradict the description or omit paid hours.
     casual = _CASUAL.search(job.values["Description"])
     if casual and not _FULL_TIME.search(f"{job.values['Type']}\n{job.values['Description']}"):
-        unknown = Pay(minimum=None, maximum=None, currency=None, unit="unknown", weekly_hours=None,
+        unknown = Pay(minimum=None, maximum=None, currency=None, unit="unknown", weekly_hours=None, max_weekly_hours=None,
                       scheduled_raise_to=None, negotiable=False)
         return Judgment(canonical_job_id=job.job_id, duplicate_job_ids=[], base_score=0,
-                        ceiling=54, term="unknown", progression=None, progression_path=None,
+                        ceiling=54, term="unknown", progression=None,
                         verification=None, conflicting_pay=[],
                         blockers=[Blocker(code="casual_role", evidence=casual.group(0))], category="Other",
                         notes=f'{SKIPPED}: the posting says "{casual.group(0)}".', pay=unknown)
@@ -482,33 +499,45 @@ def pay_adjustment(pay: Pay, open_wording: bool) -> tuple[float, int, str]:
     # A two-digit CAD base rate may omit "/hour". Test the floor provisionally,
     # without changing the quoted unit, awarding pay points or counting premiums.
     amount = pay.maximum if pay.maximum is not None else pay.minimum
+    hours_up_to = pay.weekly_hours is None and pay.max_weekly_hours is not None
     if pay.currency == "CAD" and pay.unit == "unknown" and amount is not None and 10 <= amount < 100:
-        hours = pay.weekly_hours or 40
+        hours = pay.screen_hours
         projected = amount * hours * 52
         if projected < PAY_FLOOR:
             raise_to = pay.scheduled_raise_to
             near = projected >= NEAR_FLOOR or (raise_to is not None and raise_to * hours * 52 >= PAY_FLOOR)
             reason = f"if hourly at {hours:g} h/week, CAD ${projected:,.0f}/year is below the $55,000 floor"
             return UNKNOWN_PAY_POINTS, 74 if near else 54, reason + ", verify pay period and hours"
-        return UNKNOWN_PAY_POINTS, 100, "verify pay period and hours"
+        midpoint = (pay.minimum + amount) / 2 if pay.minimum is not None else amount
+        cap = 74 if hours_up_to or midpoint * pay.ranking_hours * 52 < PAY_FLOOR else 100
+        return UNKNOWN_PAY_POINTS, cap, "verify pay period and hours"
     low, high = annual_pay(pay, pay.minimum), annual_pay(pay, pay.maximum)
-    top = high if high is not None else low
+    top = annual_pay(pay, amount, screen=True)
     if top is None or top < MIN_PLAUSIBLE_ANNUAL:
         return UNKNOWN_PAY_POINTS, 100, "verify base pay"
     points = UNKNOWN_PAY_POINTS
     if low is not None:
-        estimate = low + min(top - low, 30000) / 3
-        points = max(-8, min(8, (estimate - 60000) / (2000 if estimate < 60000 else 3000)))
-    screen = pay.unit == "hourly" and pay.weekly_hours is None
+        estimate = low + min(high - low, 30000) / 3 if high is not None else low
+        points = max(-8, min(4, (estimate - 60000) / (2000 if estimate < 60000 else 3000)))
+    screen = pay.unit == "hourly" and pay.weekly_hours is None and not hours_up_to
     if top < PAY_FLOOR:
         flexible = high is None or (pay.negotiable and open_wording)
-        later = annual_pay(pay, pay.scheduled_raise_to)
+        later = annual_pay(pay, pay.scheduled_raise_to, screen=True)
         note = f"CAD ${top:,.0f}/year" + (" at 40 h/week" if screen else "") + ", below the $55,000 floor"
         if later is not None and later >= PAY_FLOOR:
             return points, 74, note + ", verify scheduled increase"
         if top >= NEAR_FLOOR and (screen or flexible):
             return points, 74, note + (", verify paid hours" if screen else ", verify offer")
         return points, 54, note
+    if pay.unit == "hourly" and hours_up_to:
+        return points, 74, "only maximum hours stated, verify paid hours and confirm at least $55,000 base"
+    regular_top = high if high is not None else low
+    if regular_top is not None and regular_top < PAY_FLOOR:
+        hours = pay.ranking_hours
+        return points, 74, f"below $55,000 at {hours:g} h/week, verify paid hours and confirm at least $55,000 base"
+    if low is not None and high is not None and (low + high) / 2 < PAY_FLOOR:
+        basis = f" at {pay.ranking_hours:g} h/week" if pay.unit == "hourly" else ""
+        return points, 74, f"range midpoint below $55,000{basis}, confirm at least $55,000 base"
     if low is None or low < PAY_FLOOR:
         return points, 100, ("verify paid hours and " if screen else "") + "confirm at least $55,000 base"
     return points, 100, "verify paid hours and annual base" if screen else ""
@@ -535,7 +564,7 @@ def omitted_pay_cap(pay: Pay, job: ReviewJob) -> tuple[float, int, str] | None:
     if (salary.startswith("Description: ") and text.count("$") == 1
             and re.search(r"\b(?:plus|with) shift premiums?\b", text, re.I)):
         return adjustment
-    return UNKNOWN_PAY_POINTS, 74, "unverified listing below $55,000, check employer base pay"
+    return UNKNOWN_PAY_POINTS, 74, "unverified listing may be below $55,000, check employer base pay"
 
 
 def resolve_pay(result: Judgment, job: ReviewJob) -> tuple[float, int, str]:
@@ -551,7 +580,7 @@ def resolve_pay(result: Judgment, job: ReviewJob) -> tuple[float, int, str]:
     # Reject only if every credible figure fails, citing the highest one.
     offers: list[tuple[int, float, str]] = []
     for pay in [result.pay, *result.conflicting_pay]:
-        top = annual_pay(pay, pay.maximum if pay.maximum is not None else pay.minimum)
+        top = annual_pay(pay, pay.maximum if pay.maximum is not None else pay.minimum, screen=True)
         if top is None or top < MIN_PLAUSIBLE_ANNUAL:
             return UNKNOWN_PAY_POINTS, 74, "verify conflicting base pay and units"
         _, cap, note = pay_adjustment(pay, open_wording)
@@ -570,7 +599,7 @@ def rank(result: Judgment, pay_points: float, pay_cap: int) -> int:
     if result.ceiling == 74 or result.verification or result.term == "short":
         cap = min(cap, 74)
     term = {"permanent": 3, "long": 1, "unknown": 0, "short": -6}[result.term]
-    growth = 5 if (result.progression or "").strip() and (result.progression_path or "").strip() else 0
+    growth = {"practice": 3, "ownership": 5}[result.progression.level] if result.progression else 0
     total = 33 + 0.5 * fit + pay_points + term + growth
     return min(max(55, floor(total + 0.5)), fit + 8, cap)
 

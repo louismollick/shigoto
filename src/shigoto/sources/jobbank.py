@@ -199,12 +199,22 @@ def summary_field(summary_html: str, label: str) -> str:
 
 
 def fetch_description(job_url: str) -> str:
-    """Detail page text: the requirements/responsibilities block."""
+    """Keep the native offer alongside the requirements, including hours and shifts."""
     page = _session.get_text(job_url)
     soup = BeautifulSoup(page, "html.parser")
     block = soup.select_one(".job-posting-detail-requirements")
     if block and (description := html_to_text(str(block))):
-        return description
+        offer = []
+        for prop, label in (("baseSalary", "Salary"), ("employmentType", "Employment"), ("specialCommitments", "Schedule")):
+            field = soup.select_one(f".job-posting-details-body [property={prop}]")
+            if field:
+                # The visible text includes the period and workHours. Drop duplicate schema units.
+                for unit in field.select("[property=unitText].hidden"):
+                    unit.decompose()
+                text = clean(field.get_text(" ", strip=True)).replace("$ ", "$").replace(", ,", ",")
+                if text:
+                    offer.append(f"{label}: {text}")
+        return "\n".join([*offer, description])
     if soup.select_one(".job-posting-content #externalJobLink[href]"):
         # Partner listings (Indeed, Talent.com, ...) have no requirements block, but most embed the
         # partner's text, often escaped HTML, as hidden schema.org markup. Without it there is
