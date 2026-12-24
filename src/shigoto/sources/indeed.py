@@ -36,7 +36,7 @@ class IndeedAnswer:
 
 
 def check_liveness(source_ids: list[str]) -> dict[str, IndeedAnswer]:
-    """Map JobSpy source IDs (`in-<key>`) to answers. Failed batches and omitted keys are left out."""
+    """Only a healthy omission gets 'unknown'. No entry means the check itself is inconclusive."""
     by_key = {source_id.removeprefix("in-"): source_id for source_id in source_ids}
     keys = list(by_key)
     results: dict[str, IndeedAnswer] = {}
@@ -45,16 +45,32 @@ def check_liveness(source_ids: list[str]) -> dict[str, IndeedAnswer]:
         query = "query { jobData(jobKeys: %s) { results { job { key expired recruit { viewJobUrl } } } } }" % json.dumps(batch)
         try:
             data = _session.post_json(API_URL, {"query": query}, headers=_HEADERS)
-            jobs = [result["job"] for result in data["data"]["jobData"]["results"]]
+            items = data["data"]["jobData"]["results"]
+            if not isinstance(items, list):
+                continue
+            jobs = [result["job"] for result in items]
         except (requests.RequestException, RateLimited, ValueError, TypeError, KeyError):
             log.exception("indeed liveness batch failed")
             continue
+        healthy = not data.get("errors")
+        seen: set[str] = set()
         for job in jobs:
-            if isinstance(job, dict) and job.get("key") in by_key and isinstance(job.get("expired"), bool):
-                recruit = job.get("recruit")
-                view_url = recruit.get("viewJobUrl") if isinstance(recruit, dict) else ""
-                view_url = view_url if isinstance(view_url, str) else ""
-                results[by_key[job["key"]]] = IndeedAnswer("gone" if job["expired"] else "alive",
-                                                           external_apply_url(view_url),
-                                                           f".{url_host(view_url)}".endswith(".indeed.com"))
+            if not isinstance(job, dict) or job.get("key") not in batch or not isinstance(job.get("expired"), bool):
+                healthy = False
+                continue
+            source_id = by_key[job["key"]]
+            if source_id in seen:
+                healthy = False
+                results.pop(source_id, None)  # conflicting duplicates must not settle a posting
+                continue
+            seen.add(source_id)
+            recruit = job.get("recruit")
+            view_url = recruit.get("viewJobUrl") if isinstance(recruit, dict) else ""
+            view_url = view_url if isinstance(view_url, str) else ""
+            results[source_id] = IndeedAnswer("gone" if job["expired"] else "alive",
+                                              external_apply_url(view_url),
+                                              f".{url_host(view_url)}".endswith(".indeed.com"))
+        if healthy and any(results[s].liveness == "alive" for s in seen):
+            for key in batch:
+                results.setdefault(by_key[key], IndeedAnswer("unknown"))
     return results

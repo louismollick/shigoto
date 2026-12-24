@@ -4,7 +4,8 @@ The employer settles a job when it answers: its full listing (Workday, Greenhous
 page behind an aggregator's apply URL. A posting that dropped off a listing whose board still
 answers counts as gone even when its direct check can't say. When the employer can't answer,
 every checkable aggregator must agree, because a listing ending often doesn't mean the job did.
-The exception is an Indeed posting hosted on Indeed, where the employer has no other page.
+Indeed-hosted expiry is decisive. A healthy omission falls back to independent boards
+when there is no employer link. Only after 30 days unseen can their removals close the job.
 
 Indeed is checked in batches up front. Other sources cost one request per posting, capped by
 `liveness_max_per_run`; LinkedIn checks stop for the run at the first inconclusive answer,
@@ -65,34 +66,55 @@ def employer_pages(target: LivenessTarget) -> list[SourceLink]:
     return list({page.url: page for url in target.apply_urls if (page := employer_link(url))}.values())
 
 
+def _can_fall_back(target: LivenessTarget) -> bool:
+    sources = {link.source for link in target.sources}
+    return (not target.apply_urls and not sources & EMPLOYER_SOURCES and "indeed" in sources
+            and bool(sources & {"linkedin", "jobbank"}))
+
+
 def check_liveness(store: Store, config: Config, budget: int | None = None) -> dict[str, int]:
     """Check due jobs with `budget` per-posting requests, default `liveness_max_per_run`."""
     now = now_iso()
     zip_recruiter = cloudflare.configured()
     targets = store.liveness_candidates(now, zip_recruiter=zip_recruiter)
     indeed_ids = [link.source_id for target in targets for link in target.sources if link.source == "indeed"]
-    answers = indeed.check_liveness(indeed_ids) if indeed_ids else {}
-    for source_id, found in answers.items():
-        if found.apply_url or found.hosted:
-            store.record_apply_url("indeed", source_id, found.apply_url)
-    targets = store.liveness_candidates(now, zip_recruiter=zip_recruiter)  # with Indeed's current apply URLs
+    # A tick often has just one due key. Fill spare slots only, never process control answers.
+    spare = -len(indeed_ids) % indeed.BATCH_SIZE
+    controls = (store.indeed_controls(set(indeed_ids), min(3, spare))
+                if spare and any(_can_fall_back(t) for t in targets) else [])
+    answers = indeed.check_liveness(indeed_ids + controls) if indeed_ids else {}
     budget = config.liveness_max_per_run if budget is None else budget
     linkedin_blocked = False
     zip_answers: dict[str, Liveness] = {}  # by posting: separate jobs can share one jid
     zip_unknown = 0
     checked = closed = 0
     for target in targets:
+        # Refresh the links, not the due date. A new employer page changes the next check interval.
+        refresh = False
+        for link in target.sources:
+            found = answers.get(link.source_id) if link.source == "indeed" else None
+            if found and (found.apply_url or found.hosted):
+                store.record_apply_url("indeed", link.source_id, found.apply_url)
+                refresh = True
+        if refresh:
+            target = store.liveness_target(target.job_id, target.long_unseen)
         # No links to check: all are uncheckable, so 30 days unseen is the only evidence.
         result: Liveness | None = "gone" if not target.sources and target.long_unseen else "unknown"
         by_employer = False
         spent = False
+        preferred_url = ""
+        omitted = incomplete = False
         links = sorted([*target.sources, *employer_pages(target)],
-                       key=lambda link: (link.source not in EMPLOYER_SOURCES, link.source != "indeed"))
+                       key=lambda link: (link.source not in EMPLOYER_SOURCES, link.source != "indeed",
+                                         link.source == "linkedin"))
         for link in links:
             answer = answers.get(link.source_id) if link.source == "indeed" else None
             posting = ziprecruiter_detail.posting_key(link.url) if link.source == "zip_recruiter" else ""
             if link.source == "indeed":
                 value: Liveness = answer.liveness if answer else "unknown"
+                if answer and value == "unknown" and _can_fall_back(target):
+                    omitted = True
+                    continue
             elif posting in zip_answers:
                 value = zip_answers[posting]
             elif (budget == 0 or (link.source == "linkedin" and linkedin_blocked)
@@ -116,15 +138,30 @@ def check_liveness(store: Store, config: Config, budget: int | None = None) -> d
             employer = link.source in EMPLOYER_SOURCES
             if employer and value == "unknown":
                 continue  # fall back on the aggregators
+            if omitted and value == "unknown" and link.source != "indeed":
+                incomplete = True  # another board can supply a link, but cannot prove closure
+                continue
+            if value == "alive" and (omitted or link.source == "indeed"):
+                preferred_url = link.url
             result = value
             if employer or value != "gone" or (answer and answer.hosted):
                 by_employer = employer and value == "gone"
                 break
+        else:
+            # Only a complete pass over the independent boards can close an omitted posting.
+            if omitted and result == "gone":
+                if target.long_unseen and not incomplete:
+                    log.info("Closing %s after 30 days unseen, Indeed omission and board removal", target.job_id)
+                else:
+                    result = "unknown"
         if result is None and not spent:
             continue  # retry next run without spending today's check
+        if result == "gone":
+            preferred_url = next((link.url for link in target.sources if link.source == "indeed"), "")
         # A job that spent requests rotates back even when unsettled, or it would keep the
         # front of the queue and use up the budget of every run.
-        store.record_liveness(target.job_id, result or "unknown", now, by_employer=by_employer)
+        store.record_liveness(target.job_id, result or "unknown", now, by_employer=by_employer,
+                              preferred_url=preferred_url)
         checked += 1
         closed += result == "gone"
     store.commit()

@@ -453,9 +453,10 @@ def test_employer_page_settles_job_and_unknown_falls_back(monkeypatch: MonkeyPat
 
 
 def test_indeed_supplies_employer_page_for_stored_jobs(monkeypatch: MonkeyPatch, tmp_path: Path) -> None:
-    """Jobs scraped before apply URLs existed backfill from the free batch check."""
+    """A newly discovered employer page must not put an already due job back on a four-day wait."""
     store = Store(tmp_path / "t.db")
     add(store, "indeed", "in-1", "QA")
+    store.conn.execute("UPDATE jobs SET liveness_checked_at='2026-10-03T12:00:00+00:00', liveness_alive_streak=5")
     store.commit()
     calls = freeze(monkeypatch, {"in-1": IndeedAnswer("alive", LEVER_URL)}, {"lever": "gone"})
     assert check_liveness(store, config()) == {"liveness_checked": 1, "closed": 1}
@@ -679,8 +680,12 @@ def test_sheet_link_keeps_the_first_link_when_all_are_dead(monkeypatch: MonkeyPa
     add(store, "indeed", "in-1", "QA")
     add(store, "linkedin", "li-1", "QA")
     store.commit()
-    freeze(monkeypatch, {"in-1": IndeedAnswer("gone")}, {"linkedin": "gone"})
+    freeze(monkeypatch, {"in-1": IndeedAnswer("unknown")}, {"linkedin": "alive"})
     check_liveness(store, config())
+    assert store.visible_jobs()[0].url == "https://example.com/li-1"
+    freeze(monkeypatch, {"in-1": IndeedAnswer("gone")}, {"linkedin": "gone"})
+    monkeypatch.setattr("shigoto.liveness.now_iso", lambda: "2026-10-05T12:00:00+00:00")
+    assert check_liveness(store, config())["closed"] == 1
     assert store.visible_jobs()[0].url == "https://example.com/in-1"
     store.close()
 
@@ -956,3 +961,161 @@ def test_jazzhr_closed_notice(monkeypatch: MonkeyPatch, status: int, expected: s
 
     monkeypatch.setattr(ats._session, "request", request)
     assert ats.jazzhr_liveness("https://acme.applytojob.com/apply/111lhGnrt1/QA", "acme:111lhGnrt1") == expected
+
+
+def test_omitted_indeed_uses_verified_board_until_indeed_recovers(monkeypatch: MonkeyPatch, tmp_path: Path) -> None:
+    path = tmp_path / "t.db"
+    store = Store(path)
+    add(store, "indeed", "in-1", "QA")
+    add(store, "linkedin", "li-1", "QA")
+    add(store, "jobbank", "jb-1", "QA")
+    store.commit()
+    [original] = store.visible_jobs()
+    freeze(monkeypatch, {"in-1": IndeedAnswer("unknown")}, {"linkedin": "gone", "jobbank": "alive"})
+    assert check_liveness(store, config())["closed"] == 0
+    store.close()
+    store = Store(path)
+    [job] = store.visible_jobs()
+    assert job.url == "https://example.com/jb-1"
+    assert job.content_hash == original.content_hash and job.updated_at == original.updated_at
+    assert store.conn.execute("SELECT gone_at FROM job_sources WHERE source='indeed'").fetchone()[0] is None
+    calls = freeze(monkeypatch, {"in-1": IndeedAnswer("alive")})
+    monkeypatch.setattr("shigoto.liveness.now_iso", lambda: "2026-10-05T12:00:00+00:00")
+    assert check_liveness(store, config())["liveness_checked"] == 1
+    assert not calls and store.visible_jobs()[0].url == original.url
+    store.close()
+
+
+@pytest.mark.parametrize("old,other,budget,closed", [
+    (True, "gone", 1, True), (False, "gone", 1, False), (True, "alive", 1, False),
+    (True, "unknown", 1, False), (True, "gone", 0, False),
+])
+def test_indeed_omission_needs_staleness_and_independent_closure(
+    monkeypatch: MonkeyPatch, tmp_path: Path, old: bool, other: Liveness, budget: int, closed: bool,
+) -> None:
+    store = Store(tmp_path / "t.db")
+    add(store, "indeed", "in-1", "QA")
+    add(store, "linkedin", "li-1", "QA")
+    store.commit()
+    calls = freeze(monkeypatch, {"in-1": IndeedAnswer("unknown")}, {"linkedin": other})
+    if old:
+        monkeypatch.setattr("shigoto.liveness.now_iso", lambda: "2026-11-01T12:00:00+00:00")
+    assert check_liveness(store, config(), budget)["closed"] == int(closed)
+    assert len(calls) == budget
+    assert store.visible_jobs()[0].status == ("Closed" if closed else "")
+    if closed:
+        store.upsert(Job(source="indeed", source_id="in-1", url="https://example.com/in-1", title="QA",
+                         company="Acme", location="Toronto", city="Toronto"), "2026-11-02T12:00:00+00:00")
+        assert store.visible_jobs()[0].status == ""
+    store.close()
+
+
+@pytest.mark.parametrize("apply_url,other,daily", [
+    ("", "", True), ("https://example.com/apply", "", True), ("", "glassdoor", True),
+    (LEVER_URL, "", False), ("", "linkedin", False), ("", "jobbank", False),
+])
+def test_daily_when_indeed_is_only_check(tmp_path: Path, apply_url: str, other: str, daily: bool) -> None:
+    store = Store(tmp_path / "t.db")
+    add_apply(store, "indeed", "in-1", apply_url)
+    if other:
+        add(store, other, "other-1", "QA")
+    store.conn.execute("UPDATE jobs SET liveness_checked_at=?, liveness_alive_streak=5", (NOW,))
+    assert not store.liveness_candidates("2026-10-05T11:59:59+00:00")
+    assert bool(store.liveness_candidates("2026-10-05T12:00:00+00:00")) == daily
+    assert store.liveness_candidates("2026-10-08T12:00:00+00:00")
+    store.close()
+
+
+def test_single_indeed_key_checked_with_live_control(monkeypatch: MonkeyPatch, tmp_path: Path) -> None:
+    store = Store(tmp_path / "t.db")
+    add(store, "indeed", "in-missing", "QA")
+    add(store, "linkedin", "li-1", "QA")
+    add(store, "indeed", "in-control", "Control")
+    add(store, "indeed", "in-skip", "Skip")
+    [control] = [j for j in store.visible_jobs() if j.title == "Control"]
+    [skip] = [j for j in store.visible_jobs() if j.title == "Skip"]
+    store.record_liveness(control.job_id, "alive", "2026-11-01T10:00:00+00:00")
+    store.backup_reviews(["Application Status"], {skip.job_id: {"Application Status": "Skip"}}, NOW)
+
+    def post(url: str, body: dict[str, str], **kwargs: object) -> object:
+        assert 'jobKeys: ["missing", "control"]' in body["query"]
+        return {"data": {"jobData": {"results": [
+            {"job": {"key": "control", "expired": False, "recruit": {"viewJobUrl": LEVER_URL}}},
+        ]}}}
+
+    monkeypatch.setattr(indeed._session, "post_json", post)
+    monkeypatch.setattr("shigoto.liveness.now_iso", lambda: "2026-11-01T12:00:00+00:00")
+    monkeypatch.setattr("shigoto.liveness.check_source", lambda link: "gone")
+    assert check_liveness(store, config()) == {"liveness_checked": 1, "closed": 1}
+    assert control in store.visible_jobs()
+    store.close()
+
+
+@pytest.mark.parametrize("peer,errors", [(None, []), ({"key": "peer", "expired": True}, []),
+                                          ({"key": "peer", "expired": False}, ["partial"]),
+                                          ({"key": "peer", "expired": None}, [])])
+def test_unhealthy_indeed_batch_cannot_infer_omission(monkeypatch: MonkeyPatch, peer: object,
+                                                       errors: list[str]) -> None:
+    data = {"data": {"jobData": {"results": [{"job": peer}] if peer else []}}, "errors": errors}
+    monkeypatch.setattr(indeed._session, "post_json", lambda *args, **kwargs: data)
+    assert "in-missing" not in indeed.check_liveness(["in-missing", "in-peer"])
+
+
+@pytest.mark.parametrize("apply_url,answer", [
+    ("https://example.com/apply", IndeedAnswer("unknown")), ("", None),
+])
+def test_omission_never_bypasses_employer_or_failed_batch(
+    monkeypatch: MonkeyPatch, tmp_path: Path, apply_url: str, answer: IndeedAnswer | None,
+) -> None:
+    store = Store(tmp_path / "t.db")
+    add_apply(store, "indeed", "in-1", apply_url)
+    add(store, "linkedin", "li-1", "QA")
+    calls = freeze(monkeypatch, {"in-1": answer} if answer else {}, {"linkedin": "gone"})
+    monkeypatch.setattr("shigoto.liveness.now_iso", lambda: "2026-11-01T12:00:00+00:00")
+    assert check_liveness(store, config())["closed"] == 0
+    assert not calls
+    store.close()
+
+
+@pytest.mark.parametrize("sibling", ["alive", "failed"])
+def test_other_indeed_key_blocks_inferred_closure(monkeypatch: MonkeyPatch, tmp_path: Path, sibling: str) -> None:
+    store = Store(tmp_path / "t.db")
+    add(store, "indeed", "in-1", "QA")
+    add(store, "linkedin", "li-1", "QA")
+    store.conn.execute("""INSERT INTO job_sources (source,source_id,job_id,url,first_seen,last_seen)
+                          SELECT 'indeed','in-2',job_id,'https://example.com/in-2',first_seen,last_seen FROM jobs""")
+    answers = {"in-1": IndeedAnswer("unknown")}
+    if sibling == "alive":
+        answers["in-2"] = IndeedAnswer("alive")
+    calls = freeze(monkeypatch, answers, {"linkedin": "gone"})
+    monkeypatch.setattr("shigoto.liveness.now_iso", lambda: "2026-11-01T12:00:00+00:00")
+    assert check_liveness(store, config())["closed"] == 0
+    assert not calls
+    assert store.visible_jobs()[0].url == ("https://example.com/in-2" if sibling == "alive" else "https://example.com/in-1")
+    store.close()
+
+
+@pytest.mark.parametrize("bank,linkedin,preferred", [
+    ("alive", "unknown", "jb-1"), ("gone", "unknown", "in-1"),
+    ("unknown", "alive", "li-1"), ("unknown", "gone", "in-1"),
+])
+def test_omitted_indeed_prefers_job_bank_and_never_closes_on_unknown(
+    monkeypatch: MonkeyPatch, tmp_path: Path, bank: Liveness, linkedin: Liveness, preferred: str,
+) -> None:
+    store = Store(tmp_path / "t.db")
+    add(store, "indeed", "in-1", "QA")
+    add(store, "linkedin", "li-1", "QA")
+    add(store, "jobbank", "jb-1", "QA")
+    calls = freeze(monkeypatch, {"in-1": IndeedAnswer("unknown")}, {"linkedin": linkedin, "jobbank": bank})
+    monkeypatch.setattr("shigoto.liveness.now_iso", lambda: "2026-11-01T12:00:00+00:00")
+    assert check_liveness(store, config())["closed"] == 0
+    assert [link.source for link in calls] == (["jobbank"] if bank == "alive" else ["jobbank", "linkedin"])
+    assert store.visible_jobs()[0].url == f"https://example.com/{preferred}"
+    store.close()
+
+
+@pytest.mark.parametrize("expired", [True, False])
+def test_conflicting_indeed_results_are_inconclusive(monkeypatch: MonkeyPatch, expired: bool) -> None:
+    jobs = [{"job": {"key": "1", "expired": value}} for value in (expired, not expired)]
+    monkeypatch.setattr(indeed._session, "post_json", lambda *args, **kwargs: {"data": {"jobData": {"results": jobs}}})
+    assert indeed.check_liveness(["in-1"]) == {}
