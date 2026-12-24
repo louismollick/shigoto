@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from decimal import Decimal, InvalidOperation
 from itertools import groupby
@@ -9,9 +10,12 @@ from pathlib import Path
 
 import gspread
 from gspread.utils import ValueInputOption, rowcol_to_a1
+from pydantic import ValidationError
 
 from shigoto.config import Config, SheetConfig
 from shigoto.db import StoredJob, Store, now_iso
+from shigoto.pay import Pay
+from shigoto.salary_display import display_salary
 
 log = logging.getLogger(__name__)
 
@@ -21,17 +25,42 @@ APP_COLUMNS = [
 ]
 AI_COLUMNS = ["AI Reviewed At", "AI Score", "AI Notes", "AI Decision", "AI Category"]
 HEADER = APP_COLUMNS + AI_COLUMNS
+SKIPPED = "Skipped AI review"
 CHUNK = 200
 
 
-def job_row(job: StoredJob, description_max: int) -> list[str]:
+def job_row(job: StoredJob, description_max: int, *, salary: str | None = None) -> list[str]:
+    """The reviewer always gets raw evidence. Only sheet writes override Salary."""
     description = job.description
     if len(description) > description_max:
         description = description[:description_max] + " [truncated]"
     return [
-        job.job_id, job.title, job.company, job.city, job.location, job.posted_date, job.salary,
+        job.job_id, job.title, job.company, job.city, job.location, job.posted_date,
+        job.salary if salary is None else salary,
         job.job_type, job.url, job.sources, job.first_seen, job.updated_at, job.status, description,
     ]
+
+
+def sheet_salaries(store: Store, jobs: list[StoredJob]) -> dict[str, str]:
+    """Use only published judgments for the current posting revision, including after a restart."""
+    latest = {row["job_id"]: row["result"] for row in store.conn.execute(
+        """SELECT job_id, result FROM ai_results JOIN jobs USING(job_id)
+           WHERE excluded_at IS NULL AND julianday(written_at) >= julianday(updated_at)
+           ORDER BY julianday(written_at)""")}
+    salaries = {}
+    for job in jobs:
+        offers: list[Pay] = []
+        if job.job_id in latest:
+            try:
+                result = json.loads(latest[job.job_id])
+                if "weekly_hours" in result["pay"] and not result.get("notes", "").startswith(SKIPPED):
+                    # Earlier reviews had at most one hours value.
+                    offers = [Pay.model_validate({"max_weekly_hours": None, **p})
+                              for p in [result["pay"], *result.get("conflicting_pay", [])]]
+            except (KeyError, TypeError, json.JSONDecodeError, ValidationError):
+                log.warning("Ignoring unreadable pay for job %s", job.job_id)
+        salaries[job.job_id] = display_salary(job.salary, offers[0] if offers else None, offers[1:])
+    return salaries
 
 
 def reviewer_value(name: str, value: str) -> str | int:
@@ -107,6 +136,7 @@ def sync(store: Store, ws: gspread.Worksheet, config: Config) -> dict[str, int]:
     merged = store.merge_duplicates(now_iso())
     hidden = store.reevaluate_exclusions(config, now_iso())
     jobs = store.visible_jobs()
+    salaries = sheet_salaries(store, jobs)
     backed_up = store.reviews()
     row_count, col_count = len(jobs) + 1, len(APP_COLUMNS) + len(columns)
     # Grow first; shrinking after successful writes removes leftover cells below/right.
@@ -117,7 +147,7 @@ def sync(store: Store, ws: gspread.Worksheet, config: Config) -> dict[str, int]:
         chunk = jobs[i:i + CHUNK]
         start, end = i + 2, i + len(chunk) + 1
         ws.update(
-            [job_row(job, config.sheet.description_max_chars) for job in chunk],
+            [job_row(job, config.sheet.description_max_chars, salary=salaries[job.job_id]) for job in chunk],
             f"A{start}:{rowcol_to_a1(end, len(APP_COLUMNS))}", value_input_option=ValueInputOption.raw,
         )
         if columns:

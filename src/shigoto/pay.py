@@ -1,7 +1,11 @@
 """Explicit base pay in posting text, shared by searches and detail pages."""
 
 import re
+from typing import Literal, Self
 
+from pydantic import BaseModel, Field, model_validator
+
+MIN_PLAUSIBLE_ANNUAL = 15000
 _UNIT = r"hourly|hours?|hrs?|yearly|years?|yrs?|annum|annually|annual|monthly|months?|weekly|weeks?|daily|days?"
 # A space can separate Canadian thousands, but not a benefit like "$25 100% paid".
 _AMOUNT = (r"(?:\d{1,3}(?:[^\S\r\n]\d{3})+(?![kK]|\s*%|\([kK]\))(?:,\d{2})?"
@@ -29,6 +33,33 @@ _PAY_LABEL = re.compile(
 )
 # Extras like "Afternoon Shift Premium $2.00/hour" in the same clause as the amount are not base pay.
 _NOT_BASE_PAY = re.compile(r"\b(?:premiums?|bonus(?:es)?|differentials?|allowances?|stipends?)\b", re.IGNORECASE)
+
+
+class Pay(BaseModel, extra="forbid", strict=True):
+    minimum: float | None = Field(ge=0, allow_inf_nan=False)
+    maximum: float | None = Field(ge=0, allow_inf_nan=False)
+    scheduled_raise_to: float | None = Field(gt=0, allow_inf_nan=False)
+    currency: str | None
+    unit: Literal["hourly", "weekly", "biweekly", "semimonthly", "monthly", "annual", "unknown"]
+    weekly_hours: float | None = Field(gt=0, le=168, allow_inf_nan=False)
+    max_weekly_hours: float | None = Field(gt=0, le=168, allow_inf_nan=False)
+    negotiable: bool
+
+    @model_validator(mode="after")
+    def valid_range(self) -> Self:
+        if self.minimum is not None and self.maximum is not None and self.minimum > self.maximum:
+            raise ValueError("Pay minimum exceeds maximum")
+        if self.weekly_hours is not None and self.max_weekly_hours is not None and self.weekly_hours > self.max_weekly_hours:
+            raise ValueError("Invalid weekly hours range")
+        return self
+
+    @property
+    def screen_hours(self) -> float:
+        return self.max_weekly_hours or self.weekly_hours or 40
+
+    @property
+    def ranking_hours(self) -> float:
+        return self.weekly_hours or min(37.5, self.screen_hours)
 
 
 def _format_pay(amounts: list[float], currency: str, interval: str) -> str:
@@ -92,7 +123,7 @@ def description_salary(description: str, default_currency: str = "CAD", *, stric
                           clause, re.I) or re.match(r"\s*(?:signing |retention |shift )?(?:bonus|premium|allowance|gift card)",
                                                     text[match.end():], re.I)):
                 continue
-            if (interval == "yearly" and amounts[0] < 15000) or (interval == "hourly" and amounts[0] < 10):
+            if (interval == "yearly" and amounts[0] < MIN_PLAUSIBLE_ANNUAL) or (interval == "hourly" and amounts[0] < 10):
                 continue
             if len(amounts) == 1 and re.search(r"\b(up to|from|starting at|starts at)\s*$", prefix, re.I):
                 # The description itself preserves which end is open.
