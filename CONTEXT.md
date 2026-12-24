@@ -19,7 +19,7 @@ A job hidden because it no longer passes the city or title filters; kept for its
 _Avoid_: Filtered, deleted
 
 **Closed**:
-A job no longer accepting applications, as confirmed by its employer or, when the employer can't answer, by every source we can check.
+A job whose employer or available listings indicate applications have ended. With no employer link, a healthy Indeed omission can be discounted after 30 days unseen if an independent board confirms removal and every other checkable posting agrees.
 _Avoid_: Expired, removed
 
 **Employer Page**:

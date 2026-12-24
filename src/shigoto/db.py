@@ -255,6 +255,12 @@ def current_reject(review: dict[str, str], updated_at: str) -> bool:
     return reviewed.tzinfo is not None and updated.tzinfo is not None and reviewed >= updated
 
 
+def _unwanted(review: dict[str, str], updated_at: str) -> bool:
+    status = review.get("Application Status", "").strip().casefold()
+    applied = status == "applied" or bool(review.get("Applied At", "").strip())
+    return status == "skip" or (current_reject(review, updated_at) and not applied)
+
+
 def best_url(job_url: str, links: list[sqlite3.Row]) -> str:
     """The link to show: the employer's page, else a listing not known to be gone.
 
@@ -717,6 +723,38 @@ class Store:
         )
         self.conn.commit()
 
+    def _liveness_reviews(self) -> dict[str, dict[str, str]]:
+        reviews = self.reviews()
+        # Published AI decisions can be newer than the last Sheet backup. Unpublished results
+        # do not supersede it; a later backup also preserves manual decision edits and clears.
+        for result in self.conn.execute(
+            """SELECT a.job_id, a.fields FROM ai_results a LEFT JOIN reviews r ON r.job_id=a.job_id
+               WHERE a.written_at IS NOT NULL
+                   AND julianday(a.written_at) > coalesce(julianday(r.updated_at), 0)
+               ORDER BY julianday(a.written_at), a.rowid"""
+        ):
+            fields = json.loads(result["fields"])
+            reviews.setdefault(result["job_id"], {}).update({
+                "AI Decision": fields["decision"], "AI Reviewed At": fields["reviewed_at"],
+            })
+        return reviews
+
+    def indeed_controls(self, due: set[str], limit: int) -> list[str]:
+        """Recent non-due links for checking that Indeed still returns live jobs in a small batch."""
+        reviews = self._liveness_reviews()
+        controls: list[str] = []
+        for row in self.conn.execute(
+            """SELECT s.source_id, j.job_id, j.updated_at FROM job_sources s JOIN jobs j USING(job_id)
+               WHERE s.source='indeed' AND s.gone_at IS NULL AND j.closed_at IS NULL AND j.excluded_at IS NULL
+               ORDER BY julianday(s.last_seen) DESC"""
+        ):
+            if row["source_id"] in due or _unwanted(reviews.get(row["job_id"], {}), row["updated_at"]):
+                continue
+            controls.append(row["source_id"])
+            if len(controls) >= limit:
+                break
+        return controls
+
     def liveness_candidates(self, now: str, *, zip_recruiter: bool = False) -> list[LivenessTarget]:
         """Included open jobs due for closure checks, least recently checked first, then stalest.
 
@@ -724,8 +762,8 @@ class Store:
         eligible, and a changed posting resumes checks until it has a current review again.
         Uncheckable-only skips and rejects still close after 30 days unseen, since that needs no request.
 
-        A job is due a day after its last check; each consecutive "alive" answer beyond the first
-        doubles that wait, up to 4 days, so postings that stay open use fewer requests. Ordering by
+        Indeed-only checks are due daily. For other jobs each consecutive "alive" answer beyond
+        the first doubles the wait from one day up to four days to save requests. Ordering by
         staleness alone let stale jobs that keep answering "alive" use the budget and starve the rest.
 
         Full-listing sources must also be missing from their listings for CLOSED_AFTER;
@@ -748,7 +786,9 @@ class Store:
                     max(s.source IN ({names(checkable)}) OR has_employer_check(s.apply_url)) AS has_checkable_source,
                     :zip_recruiter AND max(s.source='zip_recruiter') AS has_zip_recruiter,
                     (j.liveness_checked_at IS NULL OR julianday(j.liveness_checked_at)
-                        <= julianday(:now) - min(1 << max(j.liveness_alive_streak - 1, 0), 4)) AS due
+                        <= julianday(:now) - CASE WHEN max(s.source='indeed')
+                           AND NOT max(s.source IN ({names(checkable - {"indeed"})}) OR has_employer_check(s.apply_url))
+                           THEN 1 ELSE 1 << min(max(j.liveness_alive_streak - 1, 0), 2) END) AS due
                 FROM jobs j JOIN job_sources s ON s.job_id=j.job_id
                 WHERE j.excluded_at IS NULL AND j.closed_at IS NULL
                 GROUP BY j.job_id
@@ -762,25 +802,10 @@ class Store:
                 ORDER BY coalesce(julianday(j.liveness_checked_at), 0), max(julianday(s.last_seen)), j.job_id""",
             {"uncheckable": uncheckable_cutoff, "now": now, "cutoff": cutoff, "zip_recruiter": zip_recruiter},
         ).fetchall()
-        reviews = self.reviews()
-        # Published AI decisions can be newer than the last Sheet backup. Unpublished results
-        # do not supersede it; a later backup also preserves manual decision edits and clears.
-        for result in self.conn.execute(
-            """SELECT a.job_id, a.fields FROM ai_results a LEFT JOIN reviews r ON r.job_id=a.job_id
-               WHERE a.written_at IS NOT NULL
-                   AND julianday(a.written_at) > coalesce(julianday(r.updated_at), 0)
-               ORDER BY julianday(a.written_at), a.rowid"""
-        ):
-            fields = json.loads(result["fields"])
-            reviews.setdefault(result["job_id"], {}).update({
-                "AI Decision": fields["decision"], "AI Reviewed At": fields["reviewed_at"],
-            })
+        reviews = self._liveness_reviews()
         result = []
         for row in rows:
-            review = reviews.get(row["job_id"], {})
-            status = review.get("Application Status", "").strip().casefold()
-            applied = status == "applied" or bool(review.get("Applied At", "").strip())
-            unwanted = status == "skip" or (current_reject(review, row["updated_at"]) and not applied)
+            unwanted = _unwanted(reviews.get(row["job_id"], {}), row["updated_at"])
             if row["has_checkable_source"] and unwanted:
                 continue
             # A wanted ZipRecruiter-only job is checked there until the 30-day rule closes it.
@@ -788,27 +813,32 @@ class Store:
                                    and not row["long_unseen"])
             if zip_recruiter_check and unwanted:
                 continue
-            links = self.conn.execute("SELECT source, source_id, url, apply_url FROM job_sources WHERE job_id=?",
-                                      (row["job_id"],)).fetchall()
-            result.append(LivenessTarget(
-                row["job_id"],
-                [SourceLink(s["source"], s["source_id"], s["url"]) for s in links
-                 if s["source"] not in UNCHECKABLE_SOURCES
-                 or (zip_recruiter_check and s["source"] == "zip_recruiter")],
-                [s["apply_url"] for s in links if s["apply_url"]],
-                bool(row["long_unseen"]),
-            ))
+            result.append(self.liveness_target(row["job_id"], bool(row["long_unseen"]), zip_recruiter_check))
         return result
 
-    def record_liveness(self, job_id: str, result: Liveness, now: str, *, by_employer: bool = False) -> None:
+    def liveness_target(self, job_id: str, long_unseen: bool, zip_recruiter_check: bool = False) -> LivenessTarget:
+        links = self.conn.execute("SELECT source, source_id, url, apply_url FROM job_sources WHERE job_id=? "
+                                  "ORDER BY first_seen, source_id", (job_id,)).fetchall()
+        return LivenessTarget(
+            job_id,
+            [SourceLink(s["source"], s["source_id"], s["url"]) for s in links
+             if s["source"] not in UNCHECKABLE_SOURCES
+             or (zip_recruiter_check and s["source"] == "zip_recruiter")],
+            [s["apply_url"] for s in links if s["apply_url"]],
+            long_unseen,
+        )
+
+    def record_liveness(self, job_id: str, result: Liveness, now: str, *, by_employer: bool = False,
+                        preferred_url: str = "") -> None:
         """Status changes leave material content and its update timestamp untouched."""
         self.conn.execute(
             """UPDATE jobs SET liveness_checked_at=:now,
                liveness_alive_streak=CASE :result WHEN 'alive' THEN liveness_alive_streak + 1
                                                   WHEN 'gone' THEN 0 ELSE liveness_alive_streak END,
                closed_by_employer=:by_employer,
+               url=CASE WHEN primary_source='indeed' AND :url!='' THEN :url ELSE url END,
                closed_at=CASE WHEN :result='gone' THEN :now ELSE closed_at END WHERE job_id=:job_id""",
-            {"now": now, "result": result, "job_id": job_id, "by_employer": by_employer},
+            {"now": now, "result": result, "job_id": job_id, "by_employer": by_employer, "url": preferred_url},
         )
         self.conn.commit()
 
