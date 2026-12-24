@@ -37,6 +37,9 @@ def employer_link(apply_url: str) -> SourceLink | None:
     """The check for an apply URL's ATS, or None when we can't check that host or URL shape."""
     host = url_host(apply_url)
     path = urlsplit(apply_url).path if host else ""
+    if match := re.fullmatch(r"https://([a-z0-9][-a-z0-9]*\.applytojob\.com)/apply/([a-zA-Z0-9]{10})"
+                             r"(?:/[-\w]+)?/?(?:[?#].*)?", apply_url):
+        return SourceLink("jazzhr", f"{host}:{match[2]}", f"https://{host}{path}")
     if host.endswith(".myworkdayjobs.com") and "/job/" in path:
         # Apply-flow URLs add /apply..., which would turn the detail lookup into a false 404.
         return SourceLink("workday", f"{host}:", re.sub(r"/apply(?:/.*)?$", "", f"https://{host}{path}"))
@@ -114,6 +117,8 @@ def requisition(url: str) -> str | None:
         scope, job_id = host, _number(_after(segments, "careers"))
     elif host.endswith(".oraclecloud.com"):  # One number per host, whatever the site: .../job/<id>, .../preview/<id>
         scope, job_id = host, _number(_after(segments, "preview") or _after(segments, "job"))
+    elif host.endswith(".careerplug.com") and re.fullmatch(r"/jobs/[0-9]+/apps/new/?", parts.path):
+        scope, job_id = f"{host}:jobs", segments[1]
     elif host.endswith(".workable.com") or host.endswith(".careerplug.com"):
         scope, job_id = host, _code(_after(segments, "j"))
     elif host.endswith(".jobvite.com"):

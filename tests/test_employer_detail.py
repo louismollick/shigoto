@@ -220,3 +220,47 @@ def test_temporary_robots_failure_can_recover(site: Site, monkeypatch: pytest.Mo
         assert fetch(DAYFORCE, "QA Technician") == Detail("retry")
     site.body = dayforce()
     assert fetch(DAYFORCE, "QA Technician").status == "ok"
+
+BOARD = "27b45f0d-c622-42cd-b871-538af60c2131"
+OPPORTUNITY = "94d2a387-be4e-4000-8055-b23f439aebf2"
+UKG = f"https://recruiting2.ultipro.com/TENANT/JobBoard/{BOARD}/OpportunityDetail?opportunityId={OPPORTUNITY}"
+APOLLO = "https://apollo-health-and-beauty-care.careerplug.com/jobs/3742073/apps/new"
+
+
+def ukg(**fields: object) -> str:
+    post = {"Title": "QA Technician", "Id": OPPORTUNITY, "Salaried": False,
+            "CompensationAmount": {"Code": "CAD", "Value": "24.10"},
+            "CompensationHourlyMinimum": "0.00", "CompensationHourlyMaximum": "0.00",
+            "JobBoardMemberships": [{"JobBoardId": BOARD, "PublishedExternal": True}], **fields}
+    return f"<script>var opportunity = new US.Opportunity.CandidateOpportunityDetail({json.dumps(post)});</script>"
+
+
+def test_ukg_public_board_uses_actual_rate_not_zero_range(site: Site) -> None:
+    site.robots = "User-agent: *\nDisallow: /\nAllow: */JobBoard/\nDisallow: */JobBoard/*/Styles"
+    site.body = ukg()
+    result = fetch(UKG + "&postingId=35501bc1-7cef-44bc-bbd7-a5d285f7b204", "QA Technician")
+    assert result.salary == "Employer: 24.1 CAD hourly"
+    assert site.calls[-1] == UKG
+    assert fetch(UKG.replace(OPPORTUNITY, OPPORTUNITY.upper()).replace(BOARD, BOARD.upper()),
+                 "QA Technician").salary == result.salary
+    assert fetch(UKG, "Different").status == "miss"
+    site.body = ukg(Id=BOARD)
+    assert fetch(UKG, "QA Technician").status == "miss"
+    site.body = ukg(JobBoardMemberships=[])
+    assert fetch(UKG, "QA Technician").status == "miss"
+    site.body = ukg(CompensationAmount={"Code": "CAD", "Value": "0.00"})
+    assert fetch(UKG, "QA Technician").status == "miss"
+    assert not supported(UKG + "&opportunityId=" + BOARD)
+    assert not supported(UKG.replace("OpportunityDetail", "Account/Login"))
+    site.robots += "\nDisallow: */JobBoard/*/OpportunityDetail"
+    employer_detail._session.cache_clear()
+    assert fetch(UKG, "QA Technician").status == "blocked"
+
+
+def test_careerplug_public_posting_requires_matching_number(site: Site) -> None:
+    site.body = ld({**POST, "identifier": {"value": "3742073"},
+                    "baseSalary": {"currency": "CAD", "value": {"unitText": "YEAR", "value": "40000.00"}}})
+    assert fetch(APOLLO, "QA Technician").salary == "Employer: 40,000 CAD yearly"
+    assert fetch(APOLLO.replace("3742073", "123"), "QA Technician").status == "miss"
+    assert not supported(APOLLO.removesuffix("/new"))
+    assert not supported("https://example.careerplug.com/j/1234")

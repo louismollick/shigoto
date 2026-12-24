@@ -13,9 +13,9 @@ import time
 from collections.abc import Callable
 from typing import Any
 from urllib.parse import urljoin, urlparse
-from urllib.robotparser import RobotFileParser
 
 import requests
+from protego import Protego
 
 from shigoto.models import Liveness
 
@@ -59,7 +59,7 @@ class PoliteSession:
         self._last_request = 0.0
         self.respect_robots = respect_robots
         self.robots_http_fallback = robots_http_fallback
-        self._robots: dict[str, RobotFileParser] = {}
+        self._robots: dict[str, Protego] = {}
 
     def request(self, method: str, url: str, *, respect_robots: bool | None = None, same_host: bool = False,
                 **kwargs: Any) -> requests.Response:
@@ -88,10 +88,8 @@ class PoliteSession:
         parsed = urlparse(url)
         origin = f"{parsed.scheme}://{parsed.netloc}"
         if origin not in self._robots:
-            rules = RobotFileParser(f"{origin}/robots.txt")
             # Failed robots retrieval blocks this origin until the next run.
-            rules.parse(["User-agent: *", "Disallow: /"])
-            self._robots[origin] = rules
+            self._robots[origin] = Protego.parse("User-agent: *\nDisallow: /")
             try:
                 try:
                     response = self._request("GET", f"{origin}/robots.txt")
@@ -103,12 +101,11 @@ class PoliteSession:
                 if exc.response is None or exc.response.status_code != 404:
                     raise RobotsDisallowed(f"Unable to read robots.txt for {origin}") from exc
                 response = exc.response
-            rules = RobotFileParser(f"{origin}/robots.txt")
-            rules.parse(response.text.splitlines() if response.status_code != 404 else [])
-            self._robots[origin] = rules
+            # UKG uses Allow: */JobBoard/ inside a site-wide Disallow.
+            self._robots[origin] = Protego.parse(response.text if response.status_code != 404 else "")
             delays = [float(value) for value in re.findall(r"(?im)^\s*Crawl-delay:\s*(\d+(?:\.\d+)?)", response.text)]
             self.min_interval = max([self.min_interval, *delays])
-        if not self._robots[origin].can_fetch(BROWSER_UA, url):
+        if not self._robots[origin].can_fetch(url, BROWSER_UA):
             raise RobotsDisallowed(f"robots.txt disallows {url}")
 
     def reset_robots(self) -> None:
@@ -150,14 +147,15 @@ def _retry_after(resp: requests.Response) -> float | None:
 
 
 def posting_liveness(session: PoliteSession, url: str, is_alive: Callable[[requests.Response], bool],
-                     is_gone: Callable[[requests.Response], bool] = lambda response: False) -> Liveness:
+                     is_gone: Callable[[requests.Response], bool] = lambda response: False, *,
+                     allow_redirects: bool = True) -> Liveness:
     """A posting's 404/410, or any other response `is_gone` recognizes, proves removal.
 
     Other failures are inconclusive.
     """
     try:
         # Posting URLs can come from scraped apply links, so a check never follows one off its host.
-        response = session.request("GET", url, respect_robots=True, same_host=True)
+        response = session.request("GET", url, respect_robots=True, same_host=True, allow_redirects=allow_redirects)
     except requests.HTTPError as exc:
         if exc.response is not None and (exc.response.status_code in (404, 410) or is_gone(exc.response)):
             return "gone"

@@ -183,9 +183,13 @@ def source_salary(source: str, value: str | None) -> str:
     return salary
 
 
+_ZERO_PAY = re.compile(r"^(?:(?:Employer|Estimate): )?(?:from |up to )?0(?:\.0+)?(?: - 0(?:\.0+)?)? (?:CAD|USD|\(currency unknown\))(?: |$)")
+
+
 def merge_salaries(*values: str) -> str:
     """Keep distinct employer amounts for review, preferring them over estimates."""
     amounts = [clean(part) for value in values if value for part in value.split(" | ")]
+    amounts = [amount for amount in amounts if amount and not _ZERO_PAY.match(amount)]
     reliable = {amount for amount in amounts if not unverified_salary(amount)}
     return " | ".join(sorted(reliable)) or next(iter(amounts), "")
 
@@ -305,10 +309,11 @@ class Store:
                  for row in self.conn.execute("SELECT * FROM jobs")],
             )
             self.conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('content_hash_version', '3')")
-        if not self.get_meta("posting_pay_v1"):
-            for record in self.conn.execute("SELECT job_id FROM jobs WHERE description LIKE '%$%'").fetchall():
+        if not self.get_meta("posting_pay_v2"):
+            # Employer overlays can supply the only description containing pay.
+            for record in self.conn.execute("SELECT job_id FROM jobs").fetchall():
                 self.refresh_evidence(record["job_id"], now_iso())
-            self.set_meta("posting_pay_v1", "1")
+            self.set_meta("posting_pay_v2", "1")
         self.conn.commit()
 
     def close(self) -> None:
@@ -437,6 +442,8 @@ class Store:
 
     def _effective(self, job_id: str, title: str, description: str, salary: str) -> tuple[str, str]:
         """Keep search fields as fallback. The sheet, review and hash use the same evidence."""
+        if _ZERO_PAY.match(salary) or " | " in salary:
+            salary = merge_salaries(salary)
         keys = self.job_requisitions(job_id)
         if not conflicts(self._verified_keys(keys, title), set()):
             for key in sorted(keys):

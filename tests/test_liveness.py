@@ -3,10 +3,10 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from pathlib import Path
-from urllib.robotparser import RobotFileParser
 
 import pytest
 import requests
+from protego import Protego
 from pytest import MonkeyPatch
 
 from shigoto.config import Config, SheetConfig, SlugBoard
@@ -21,6 +21,8 @@ CHECKS: list[tuple[Callable[[str, str], Liveness], PoliteSession, str, str, obje
     (workday.check_liveness, workday._session,
      "https://saputo.wd5.myworkdayjobs.com/en-US/Saputo_External_Careers/job/Toronto/QA_R1", "saputo:R1",
      {"jobPostingInfo": {"title": "QA", "jobReqId": "R1"}}),
+    (ats.jazzhr_liveness, ats._session, "https://acme.applytojob.com/apply/111lhGnrt1/QA", "acme:111lhGnrt1",
+     '<body class="job-111lhGnrt1"><div id="job-application-form-container">'),
     (ats.greenhouse_liveness, ats._session, "https://example.com/1", "board:1", {"id": 1, "title": "QA"}),
     (ats.lever_liveness, ats._session, "https://example.com/1", "board:1", {"id": "1", "text": "QA"}),
     (ats.smartrecruiters_liveness, ats._session, "https://example.com/1", "board:1", {"id": "1", "name": "QA"}),
@@ -748,8 +750,7 @@ def test_failed_smartrecruiters_detail_is_still_a_sighting(tmp_path: Path, monke
 
 def test_posting_check_refuses_off_host_redirect(monkeypatch: MonkeyPatch) -> None:
     session = PoliteSession(min_interval=0)
-    session._robots["https://jobs.lever.co"] = RobotFileParser()
-    session._robots["https://jobs.lever.co"].parse([])
+    session._robots["https://jobs.lever.co"] = Protego.parse("")
     requested: list[str] = []
 
     def request(method: str, url: str, **kwargs: object) -> requests.Response:
@@ -936,3 +937,22 @@ def test_smartrecruiters_failure_preserves_pay_until_confirmed_removed(tmp_path:
         assert json.loads(raw)["salary"] == saved.salary and last_seen == f"t{i}"
     assert store.upsert(source._detail(board, posting, "Toronto"), "t5") == "changed"
     assert store.visible_jobs()[0].salary == ""
+
+def test_jazzhr_employer_closure_overrides_live_aggregator(monkeypatch: MonkeyPatch, tmp_path: Path) -> None:
+    store = Store(tmp_path / "jobs.db")
+    url = "https://agatlaboratories.applytojob.com/apply/111lhGnrt1/Fire-Assay-Technician"
+    add_apply(store, "indeed", "in-1", url + "?source=INDE&~")
+    calls = freeze(monkeypatch, {"in-1": IndeedAnswer("alive")}, {"jazzhr": "gone"})
+    assert check_liveness(store, config())["closed"] == 1
+    assert calls == [SourceLink("jazzhr", "agatlaboratories.applytojob.com:111lhGnrt1", url)]
+    assert store.visible_jobs()[0].status == "Closed"
+
+
+@pytest.mark.parametrize(("status", "expected"), [(200, "gone"), (403, "unknown"), (302, "unknown")])
+def test_jazzhr_closed_notice(monkeypatch: MonkeyPatch, status: int, expected: str) -> None:
+    def request(method: str, url: str, **kwargs: object) -> requests.Response:
+        assert kwargs["allow_redirects"] is False
+        return response(url, "<p>This position is no longer available.</p>", status)
+
+    monkeypatch.setattr(ats._session, "request", request)
+    assert ats.jazzhr_liveness("https://acme.applytojob.com/apply/111lhGnrt1/QA", "acme:111lhGnrt1") == expected

@@ -208,7 +208,8 @@ def test_pay_floor(score: int, pay: int, expected_score: int, decision: str) -> 
 @pytest.mark.parametrize(("unit", "amount", "hours", "expected"), [
     ("hourly", 29, 36, 54), ("hourly", 29, 40, 78), ("hourly", 29, None, 78),
     ("hourly", 26, None, 74), ("hourly", 26, 40, 54), ("hourly", 19, None, 54),
-    ("hourly", 37, None, 83), ("hourly", 2, None, 75), ("unknown", 23.25, None, 75),
+    ("hourly", 37, None, 83), ("hourly", 2, None, 75), ("unknown", 23.25, None, 54), ("unknown", 26, None, 74),
+    ("unknown", 30, None, 75), ("unknown", 23.25, 46, 75),
     ("biweekly", 2914, None, 83), ("semimonthly", 2500, None, 78),
     ("hourly", 25, 43, 75), ("weekly", 1000, None, 54), ("monthly", 3900, None, 54), ("monthly", 5000, None, 78),
 ])
@@ -1110,3 +1111,65 @@ def test_review_full_sqlite_evidence_for_matching_sheet_revision(tmp_path: Path)
     for row in rows:
         row["Updated At"] = "2026-10-02T10:00:00-05:00"
     assert run(store, Worksheet(rows, HEADER), judge=lambda *_: pytest.fail("stale revision")).reviewed == 0
+
+
+def test_unlabelled_shift_rate_screens_and_rescores_from_saved_evidence(tmp_path: Path) -> None:
+    sheet = Worksheet([record(Salary="Description: 19 - 20.51 CAD",
+                              Description="The salary range for this role is $19.00-$20.51 plus shift premiums.")])
+    store = Store(tmp_path / "t.db")
+    pay = annual(19, 20.51).model_copy(update={"unit": "unknown"})
+    with patch("shigoto.review.pay_adjustment", return_value=(-2.5, 100, "verify base pay")):
+        assert run(store, sheet, judge=lambda *_: judgment(pay=pay)).recommend == 1
+    assert run(store, sheet, judge=lambda *_: pytest.fail("lost saved evidence")).reject == 1
+    assert sheet.rows[1][HEADERS.index("AI Score")] == "54"
+    notes = sheet.rows[1][HEADERS.index("AI Notes")]
+    assert "if hourly" in notes.lower() and "42,661" in notes and "40 h/week" in notes
+    assert run(store, sheet, judge=lambda *_: pytest.fail("repeated review")).pending == 0
+
+
+def test_omitted_bureau_veritas_amount_can_use_explicit_description_rate() -> None:
+    _, [job] = read_jobs(Worksheet([record(Salary="Description: 20.51 CAD",
+        Description="The salary range for this role is $20.51 plus shift premiums.")]).rows, ReviewReport())
+    omitted = annual(None, None).model_copy(update={"unit": "unknown"})
+    assert finalize(judgment(pay=omitted), job, job).score == 54
+
+
+@pytest.mark.parametrize(("salary", "expected"), [
+    ("40,000 CAD yearly", 74), ("18 - 21 CAD hourly", 74), ("Estimate: 40,000 CAD yearly", 75),
+    ("40,000 - 62,000 CAD yearly", 75), ("Description: 19 - 20.51 CAD", 74),
+    ("up to 40,000 CAD yearly", 74), ("3,000 CAD monthly", 74), ("from 40,000 CAD yearly", 75),
+])
+def test_only_screen_unverified_low_pay_when_employer_pay_missing(salary: str, expected: int) -> None:
+    _, [job] = read_jobs(Worksheet([record(Salary=salary)]).rows, ReviewReport())
+    omitted = annual(None, None).model_copy(update={"unit": "unknown", "currency": None})
+    assert finalize(judgment(pay=omitted), job, job).score == expected
+    assert finalize(judgment(pay=annual(60000, 60000)), job, job).score == 78
+
+
+
+def test_recheck_duplicate_using_canonical_salary(tmp_path: Path) -> None:
+    sheet = Worksheet([record("main", Salary="Description: 19 - 20.51 CAD"), record("copy", Salary="")])
+    store = Store(tmp_path / "t.db")
+    pay = annual(None, None)
+    with patch("shigoto.review.resolve_pay", return_value=(-2.5, 100, "verify base pay")):
+        assert run(store, sheet, judge=lambda *_: judgment("main", duplicate_job_ids=["copy"], pay=pay)).recommend == 2
+    report = run(store, sheet, judge=lambda *_: pytest.fail("lost saved evidence"))
+    assert report.maybe == 2 and report.pending == 0
+    assert [row[HEADERS.index("AI Score")] for row in sheet.rows[1:]] == ["74", "74"]
+
+
+def test_legacy_estimate_does_not_limit_score() -> None:
+    _, [job] = read_jobs(Worksheet([record(Salary="40,000 CAD yearly",
+        Description="Estimated salary: $40,000 per year.")]).rows, ReviewReport())
+    omitted = annual(None, None).model_copy(update={"unit": "unknown", "currency": None})
+    assert finalize(judgment(pay=omitted), job, job).score == 75
+
+
+def test_cached_copy_still_checks_reported_rate_when_canonical_closed(tmp_path: Path) -> None:
+    sheet = Worksheet([record("main"), record("copy")])
+    store = Store(tmp_path / "t.db")
+    pay = annual(19, 20.51).model_copy(update={"unit": "unknown"})
+    with patch("shigoto.review.resolve_pay", return_value=(-2.5, 100, "verify base pay")):
+        assert run(store, sheet, judge=lambda *_: judgment("main", duplicate_job_ids=["copy"], pay=pay)).recommend == 2
+    sheet.rows[1][HEADERS.index("Status")] = "Closed"
+    assert run(store, sheet, judge=lambda *_: judgment("copy", pay=pay)).reject == 1

@@ -7,12 +7,12 @@ import re
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Literal
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import requests
 from bs4 import BeautifulSoup
 
-from shigoto.employer import requisition, url_host
+from shigoto.employer import _UUID, requisition, url_host
 from shigoto.http import OffHostRedirect, PoliteSession, RateLimited, RobotsDisallowed
 from shigoto.normalize import norm_title
 from shigoto.text import html_to_text
@@ -29,7 +29,7 @@ class Detail:
 
 _DAYFORCE = "jobs.dayforcehcm.com"
 # requisition() also recognizes arbitrary employer sites for deduplication. Only fetch
-# known ATS detail routes, never a tracking query or an application form.
+# known public posting routes. CareerPlug embeds its JobPosting above the form.
 _PATHS = {
     _DAYFORCE: r"/[a-zA-Z]{2}(?:-[a-zA-Z]{2})?/[-\w]+/[-\w]+/jobs/[0-9]+",
     "boards.greenhouse.io": r"/[-\w]+/jobs/[0-9]+",
@@ -51,7 +51,16 @@ def _posting_url(url: str) -> str:
     if parts.scheme != "https" or parts.netloc.lower() != host:
         return ""
     pattern = _PATHS.get(host)
-    if re.fullmatch(r"[a-z0-9][-a-z0-9]*\.icims\.com", host):
+    if re.fullmatch(r"recruiting[0-9]*\.ultipro\.(?:com|ca)", host):
+        ids = parse_qs(parts.query, keep_blank_values=True).get("opportunityId", [])
+        if (len(ids) != 1 or not _UUID.fullmatch(ids[0]) or not re.fullmatch(
+                rf"/[-\w]+/JobBoard/(?i:{_UUID.pattern})/OpportunityDetail", parts.path)):
+            return ""
+        page = f"https://{host}{parts.path}?opportunityId={ids[0]}"
+        return page if requisition(page) == requisition(url) else ""
+    if re.fullmatch(r"[a-z0-9][-a-z0-9]*\.careerplug\.com", host):
+        pattern = r"/jobs/[0-9]+/apps/new"
+    elif re.fullmatch(r"[a-z0-9][-a-z0-9]*\.icims\.com", host):
         pattern = r"/jobs/[0-9]+/(?:[-\w]+/)?job"
     elif re.fullmatch(r"[a-z0-9][-a-z0-9]*\.bamboohr\.com", host):
         pattern = r"/careers/[0-9]+"
@@ -213,6 +222,33 @@ def _dayforce(data: object, page: str, title: str) -> Detail:
     return _detail(job, description, salary, facts, req_id if req_id.isdecimal() else "")
 
 
+def _ukg(page: str, title: str, body: str) -> Detail:
+    # Parse the same public opportunity the page displays, without executing JS.
+    marker = "new US.Opportunity.CandidateOpportunityDetail("
+    if body.count(marker) != 1:
+        return Detail("miss")
+    job, _ = json.JSONDecoder().raw_decode(body.split(marker)[1].lstrip())
+    parts = urlsplit(page)
+    board = parts.path.split("/")[3]
+    if (not isinstance(job, dict) or _title(job.get("Title")) != title
+            or str(job.get("Id")).casefold() != parse_qs(parts.query)["opportunityId"][0].casefold()):
+        return Detail("miss")
+    boards = job.get("JobBoardMemberships")
+    if not isinstance(boards, list) or not any(isinstance(b, dict) and str(b.get("JobBoardId")).casefold() == board.casefold()
+                                              and b.get("PublishedExternal") is True for b in boards):
+        return Detail("miss")
+    # The unused hourly/annual range fields can be 0 or 1. Only use the
+    # published fixed amount with an explicit pay period.
+    amount = job.get("CompensationAmount")
+    salaried = job.get("Salaried")
+    salary = ""
+    if isinstance(amount, dict) and isinstance(salaried, bool):
+        salary = _salary(amount.get("Code"), "year" if salaried else "hour", None, None, amount.get("Value"))
+    # UKG lists requirements separately from Description. Keep the complete
+    # listing instead of replacing it with a partial job description.
+    return _detail(job, "", salary, [])
+
+
 def _postings(data: object) -> list[dict[str, object]]:
     if isinstance(data, list):
         return [post for item in data for post in _postings(item)]
@@ -229,6 +265,8 @@ def _parse(page: str, title: str, body: str) -> Detail:
     title = _title(title)
     if not title:
         return Detail("miss")
+    if ".ultipro." in url_host(page):
+        return _ukg(page, title, body)
     if url_host(page) == _DAYFORCE and (scripts := soup.select("script#__NEXT_DATA__")):
         if len(scripts) != 1:
             return Detail("miss")
