@@ -17,6 +17,7 @@ import subprocess
 import time
 from collections import Counter
 from collections.abc import Callable
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import datetime
 from importlib.resources import files
@@ -28,7 +29,7 @@ from zoneinfo import ZoneInfo
 import gspread
 from gspread.exceptions import APIError
 from gspread.utils import ValueInputOption, ValueRenderOption, rowcol_to_a1
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from requests.exceptions import RequestException
 
 from shigoto.config import Config, ReviewConfig
@@ -564,59 +565,93 @@ def review_rows(store: Store, ws: gspread.Worksheet, config: ReviewConfig, *, dr
     by_id = {job.job_id: job for job in jobs}
     selected_ids = {job.job_id for job in selected}
     reused: set[str] = set()  # published from an identical posting's judgment
-    for job in selected:
-        if job.job_id in prepared:
-            continue
-        fingerprint = fingerprints[job.job_id]
+
+    def prepare(job: ReviewJob, result: Judgment, *, cached: bool) -> None:
         group = groups[group_key(job)]
-        try:
-            cached = store.conn.execute("SELECT result FROM ai_results WHERE job_id=? AND fingerprint=? AND policy=?",
-                                        (job.job_id, fingerprint, policy)).fetchone()
-            if cached:
-                result = Judgment.model_validate_json(cached["result"])
-            elif (twin := twin_judgment(store, job, group, policy, fingerprints)) is not None:
-                result = twin
-                reused.add(job.job_id)
-            else:
-                result = rule_judgment(job) or judge(job, group, config)
+        fingerprint = fingerprints[job.job_id]
+        validate_references(result, job, group)
+        # Never overwrite a member of an already confirmed group with a conflicting
+        # canonical. Publish this job on its own instead, leaving other members' results
+        # untouched, so it does not stay pending and get re-judged on every run.
+        for member_id in {result.canonical_job_id, *result.duplicate_job_ids}:
+            member = store.conn.execute("SELECT result FROM ai_results WHERE job_id=? AND fingerprint=? AND policy=?",
+                                        (member_id, fingerprint, policy)).fetchone()
+            if member and Judgment.model_validate_json(member["result"]).canonical_job_id != result.canonical_job_id:
+                log.warning("Job ID %s: canonical %s conflicts with the saved result for %s; publishing it standalone",
+                            job.job_id, result.canonical_job_id, member_id)
+                result = result.model_copy(update={"canonical_job_id": job.job_id, "duplicate_job_ids": []})
+                break
+        # A newly confirmed duplicate inherits an existing canonical judgment,
+        # including when its canonical was published in an earlier capped run.
+        known = store.conn.execute("SELECT result FROM ai_results WHERE job_id=? AND fingerprint=? AND policy=?",
+                                   (result.canonical_job_id, fingerprint, policy)).fetchone()
+        if known and not cached:
+            prior = Judgment.model_validate_json(known["result"])
+            members = {result.canonical_job_id, *result.duplicate_job_ids, *prior.duplicate_job_ids}
+            result = prior.model_copy(update={"duplicate_job_ids": sorted(members - {prior.canonical_job_id})})
             validate_references(result, job, group)
-            # Never overwrite a member of an already confirmed group with a conflicting
-            # canonical. Publish this job on its own instead, leaving other members' results
-            # untouched, so it does not stay pending and get re-judged on every run.
-            for member_id in {result.canonical_job_id, *result.duplicate_job_ids}:
-                member = store.conn.execute("SELECT result FROM ai_results WHERE job_id=? AND fingerprint=? AND policy=?",
-                                            (member_id, fingerprint, policy)).fetchone()
-                if member and Judgment.model_validate_json(member["result"]).canonical_job_id != result.canonical_job_id:
-                    log.warning("Job ID %s: canonical %s conflicts with the saved result for %s; publishing it standalone",
-                                job.job_id, result.canonical_job_id, member_id)
-                    result = result.model_copy(update={"canonical_job_id": job.job_id, "duplicate_job_ids": []})
+        canonical = by_id[result.canonical_job_id]
+        for target_id in {result.canonical_job_id, *result.duplicate_job_ids}:
+            target = by_id[target_id]
+            fields = finalize(result, target, canonical)
+            if target_id in selected_ids:
+                prepared[target_id] = fields
+            if not dry_run:
+                existing = store.conn.execute("SELECT result FROM ai_results WHERE job_id=? AND fingerprint=? AND policy=?",
+                                              (target_id, fingerprints[target_id], policy)).fetchone()
+                if target_id not in selected_ids and existing and existing["result"] == result.model_dump_json():
+                    continue
+                save_result(store, target, fingerprints[target_id], policy, result, fields)
+
+    # Only the CLI calls run off-thread. Save each result before looking up another
+    # member of its group so twins and confirmed duplicates see the same cache.
+    workers = 5 if config.provider == "codex" else 1
+    pending = [(group_key(job), job) for job in selected]
+    running: dict[Future[Judgment], ReviewJob] = {}
+    stopped = False
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        while pending or running:
+            busy = {group_key(job) for job in running.values()}
+            while not stopped and len(running) < workers:
+                index = next((i for i, (key, _) in enumerate(pending) if key not in busy), None)
+                if index is None:
                     break
-            # A newly confirmed duplicate inherits an existing canonical judgment,
-            # including when its canonical was published in an earlier capped run.
-            known = store.conn.execute("SELECT result FROM ai_results WHERE job_id=? AND fingerprint=? AND policy=?",
-                                       (result.canonical_job_id, fingerprint, policy)).fetchone()
-            if known and not cached:
-                prior = Judgment.model_validate_json(known["result"])
-                members = {result.canonical_job_id, *result.duplicate_job_ids, *prior.duplicate_job_ids}
-                result = prior.model_copy(update={"duplicate_job_ids": sorted(members - {prior.canonical_job_id})})
-                validate_references(result, job, group)
-            canonical = by_id[result.canonical_job_id]
-            for target_id in {result.canonical_job_id, *result.duplicate_job_ids}:
-                target = by_id[target_id]
-                fields = finalize(result, target, canonical)
-                if target_id in selected_ids:
-                    prepared[target_id] = fields
-                if not dry_run:
-                    existing = store.conn.execute("SELECT result FROM ai_results WHERE job_id=? AND fingerprint=? AND policy=?",
-                                                  (target_id, fingerprints[target_id], policy)).fetchone()
-                    if target_id not in selected_ids and existing and existing["result"] == result.model_dump_json():
-                        continue
-                    save_result(store, target, fingerprints[target_id], policy, result, fields)
-        except ReviewerUnavailable as error:
-            report.failures.append(Failure(job_id=job.job_id, error=str(error)))
-            break  # Authentication/usage failures must not burn more calls.
-        except (ValueError, ValidationError) as error:
-            report.failures.append(Failure(job_id=job.job_id, error=str(error)))
+                key, job = pending.pop(index)
+                if job.job_id in prepared:
+                    continue
+                group = groups[key]
+                try:
+                    cached = store.conn.execute(
+                        "SELECT result FROM ai_results WHERE job_id=? AND fingerprint=? AND policy=?",
+                        (job.job_id, fingerprints[job.job_id], policy)).fetchone()
+                    if cached:
+                        prepare(job, Judgment.model_validate_json(cached["result"]), cached=True)
+                    elif (twin := twin_judgment(store, job, group, policy, fingerprints)) is not None:
+                        prepare(job, twin, cached=False)
+                        reused.add(job.job_id)
+                    elif (rule := rule_judgment(job)) is not None:
+                        prepare(job, rule, cached=False)
+                    elif any(f.done() for f in running):
+                        # A provider failure may have arrived during lookup. Handle it before submitting.
+                        pending.insert(index, (key, job))
+                        break
+                    else:
+                        running[pool.submit(judge, job, group, config)] = job
+                        busy.add(key)
+                except ValueError as error:
+                    report.failures.append(Failure(job_id=job.job_id, error=str(error)))
+            if not running:
+                break
+            done, _ = wait(running, return_when=FIRST_COMPLETED)
+            for future in done:
+                job = running.pop(future)
+                try:
+                    prepare(job, future.result(), cached=False)
+                except ReviewerUnavailable as error:
+                    stopped = True  # Drain calls already in flight but spend no more quota.
+                    report.failures.append(Failure(job_id=job.job_id, error=str(error)))
+                except ValueError as error:
+                    report.failures.append(Failure(job_id=job.job_id, error=str(error)))
     if dry_run:
         report.previews = prepared
         return report

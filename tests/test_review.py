@@ -2,8 +2,11 @@ import json
 import subprocess
 import time
 from collections.abc import Callable
+from concurrent.futures import Future
 from pathlib import Path
+from threading import Barrier
 from typing import cast
+from unittest.mock import patch
 
 import gspread
 import pytest
@@ -452,6 +455,56 @@ def test_transient_write_retry_keeps_notes(tmp_path: Path) -> None:
     sheet.errors = [api_error(429)]
     report = run(Store(tmp_path / "t.db"), sheet, judge=lambda *args: judgment())
     assert report.reviewed == 1 and sheet.writes[0] == sheet.writes[1]
+
+
+def test_codex_overlaps_five_groups_and_reuses_the_first_twin(tmp_path: Path) -> None:
+    sheet = Worksheet([record("z"), record("y"), *(record(name, Company=name) for name in "abcd")])
+    started = Barrier(5, timeout=5)
+    calls: list[str] = []
+
+    def judge(job: ReviewJob, group: list[ReviewJob], config: ReviewConfig) -> Judgment:
+        calls.append(job.job_id)
+        started.wait()
+        return judgment(job.job_id)
+
+    report = run(Store(tmp_path / "t.db"), sheet, judge=judge)
+    assert sorted(calls) == list("abcdz")
+    assert (report.reviewed, report.skipped, report.pending) == (6, 1, 0)
+    assert [write[0]["range"] for write in sheet.writes] == ["M2", "M3", "M7", "M6", "M5", "M4"]
+
+
+def test_outage_during_lookup_blocks_the_next_submission(tmp_path: Path) -> None:
+    sheet = Worksheet([record("b"), record("a", Company="Another")])
+    first: Future[Judgment] = Future()
+
+    def lookup(job: ReviewJob) -> None:
+        if job.job_id == "a":
+            first.set_exception(ReviewerUnavailable("usage limit reached"))
+
+    with patch("shigoto.review.rule_judgment", lookup), patch(
+        "shigoto.review.ThreadPoolExecutor.submit", return_value=first
+    ) as submit:
+        report = run(Store(tmp_path / "t.db"), sheet)
+    submit.assert_called_once()
+    assert report.pending == 2 and [failure.job_id for failure in report.failures] == ["b"]
+
+
+def test_usage_limit_drains_inflight_calls_without_starting_more(tmp_path: Path) -> None:
+    sheet = Worksheet([record(name, Company="f" if name == "a" else name, Description=name)
+                       for name in "abcdef"])
+    started = Barrier(5, timeout=5)
+    calls: list[str] = []
+
+    def judge(job: ReviewJob, group: list[ReviewJob], config: ReviewConfig) -> Judgment:
+        calls.append(job.job_id)
+        started.wait()
+        if job.job_id == "f":
+            raise ReviewerUnavailable("usage limit reached")
+        return judgment(job.job_id)
+
+    report = run(Store(tmp_path / "t.db"), sheet, judge=judge)
+    assert sorted(calls) == list("bcdef")
+    assert (report.reviewed, report.pending, len(report.failures)) == (4, 2, 1)
 
 
 def test_reviewer_unavailable_stops_calls_but_publishes_prior_results(tmp_path: Path) -> None:
