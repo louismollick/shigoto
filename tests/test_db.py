@@ -878,3 +878,20 @@ def test_correct_legacy_salary_units(tmp_path: Path, text: str, old: str, expect
     store = Store(tmp_path / "jobs.db")
     store.upsert(job(description=text, salary=old), "t1")
     assert store.visible_jobs()[0].salary == expected
+
+
+def test_backfill_recovers_pay_and_removes_zero_only_once(tmp_path: Path) -> None:
+    path = tmp_path / "jobs.db"
+    store = Store(path)
+    store.upsert(job(), "t1")
+    store.upsert(job(source_id="in-2", title="QA Clerk"), "t1")
+    store.conn.execute("UPDATE jobs SET salary='0 CAD hourly', content_hash='old' WHERE title='QA Technician'")
+    store.conn.execute("DELETE FROM meta WHERE key='posting_pay_v2'")
+    store.commit()
+    store.close()
+    store = Store(path)
+    jobs = {j.title: j for j in store.visible_jobs()}
+    assert jobs["QA Technician"].salary == "" and jobs["QA Technician"].updated_at != "t1"
+    assert jobs["QA Clerk"].updated_at == "t1"
+    store.close()
+    assert Store(path).visible_jobs() == list(jobs.values())

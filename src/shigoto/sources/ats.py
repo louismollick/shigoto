@@ -223,6 +223,18 @@ class SmartRecruitersSource:
         )
 
 
+def jazzhr_liveness(url: str, source_id: str) -> Liveness:
+    # Only the requested posting can settle the job. A redirect could land
+    # on a different vacancy or an unrelated error page.
+    code = source_id.partition(":")[2]
+    return posting_liveness(
+        _session, url,
+        lambda r: f"job-{code}" in r.text and 'id="job-application-form-container"' in r.text,
+        lambda r: r.status_code == 200 and '<p>This position is no longer available.</p>' in r.text,
+        allow_redirects=False,
+    )
+
+
 def greenhouse_liveness(url: str, source_id: str) -> Liveness:
     slug, sep, posting_id = source_id.partition(":")
     if not sep or not posting_id.isdigit():

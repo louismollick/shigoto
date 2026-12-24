@@ -293,7 +293,8 @@ def input_hash(group: list[ReviewJob]) -> str:
                                     sort_keys=True).encode()).hexdigest()
 
 
-def needs_review(store: Store, job: ReviewJob, policy: str) -> bool:
+def needs_review(store: Store, job: ReviewJob, policy: str,
+                 by_id: dict[str, ReviewJob] | None = None) -> bool:
     # Never judge a title alone. A blank row waits, unscored, until a detail fetch fills it.
     if not job.values["Description"].strip():
         return False
@@ -307,10 +308,19 @@ def needs_review(store: Store, job: ReviewJob, policy: str) -> bool:
     # Legacy scores are re-reviewed once. Prompt/model changes reset
     # that version without a future cutoff that repeatedly selects the same rows.
     # A result written before this content doesn't count: a run can die between the Sheet and SQLite.
-    return store.conn.execute(
-        """SELECT 1 FROM ai_results WHERE job_id=? AND policy=? AND written_at IS NOT NULL
-           AND julianday(written_at) >= julianday(?) LIMIT 1""",
-        (job.job_id, policy, job.values["Updated At"])).fetchone() is None
+    saved = store.conn.execute(
+        """SELECT result, fields FROM ai_results WHERE job_id=? AND policy=? AND written_at IS NOT NULL
+           AND julianday(written_at) >= julianday(?) ORDER BY julianday(written_at) DESC LIMIT 1""",
+        (job.job_id, policy, job.values["Updated At"])).fetchone()
+    if saved is None:
+        return True
+    # Reapply a tighter floor to cached evidence without rejudging unaffected jobs.
+    score = AIFields.model_validate_json(saved["fields"]).score
+    if score < 55:
+        return False
+    result = Judgment.model_validate_json(saved["result"])
+    canonical = (by_id or {}).get(result.canonical_job_id, job)
+    return score > resolve_pay(result, canonical)[1]
 
 
 def annual_pay(pay: Pay, amount: float | None) -> float | None:
@@ -469,6 +479,18 @@ def validate_references(result: Judgment, focus: ReviewJob, group: list[ReviewJo
 
 def pay_adjustment(pay: Pay, open_wording: bool) -> tuple[float, int, str]:
     """Rank the lower part of a range, but screen eligibility against its maximum."""
+    # A two-digit CAD base rate may omit "/hour". Test the floor provisionally,
+    # without changing the quoted unit, awarding pay points or counting premiums.
+    amount = pay.maximum if pay.maximum is not None else pay.minimum
+    if pay.currency == "CAD" and pay.unit == "unknown" and amount is not None and 10 <= amount < 100:
+        hours = pay.weekly_hours or 40
+        projected = amount * hours * 52
+        if projected < PAY_FLOOR:
+            raise_to = pay.scheduled_raise_to
+            near = projected >= NEAR_FLOOR or (raise_to is not None and raise_to * hours * 52 >= PAY_FLOOR)
+            reason = f"if hourly at {hours:g} h/week, CAD ${projected:,.0f}/year is below the $55,000 floor"
+            return UNKNOWN_PAY_POINTS, 74 if near else 54, reason + ", verify pay period and hours"
+        return UNKNOWN_PAY_POINTS, 100, "verify pay period and hours"
     low, high = annual_pay(pay, pay.minimum), annual_pay(pay, pay.maximum)
     top = high if high is not None else low
     if top is None or top < MIN_PLAUSIBLE_ANNUAL:
@@ -492,9 +514,38 @@ def pay_adjustment(pay: Pay, open_wording: bool) -> tuple[float, int, str]:
     return points, 100, "verify paid hours and annual base" if screen else ""
 
 
-def resolve_pay(result: Judgment, open_wording: bool) -> tuple[float, int, str]:
+def omitted_pay_cap(pay: Pay, job: ReviewJob) -> tuple[float, int, str] | None:
+    """A low listing the reviewer couldn't verify should not be a recommendation."""
+    salary = job.values["Salary"]
+    text = job.values["Description"]
+    if re.search(r"\bestimated?\b[^.\n]{0,40}\b(?:salary|pay|wage|rate|compensation)\b", text, re.I):
+        return None  # Older JobSpy fallbacks lost the estimate label.
+    match = re.fullmatch(
+        r"(?:(?:Employer|Description): )?(?:up to )?(?:[\d,.]+ - )?(\d+(?:,\d{3})*(?:\.\d+)?) CAD"
+        r"(?: (hourly|weekly|biweekly|semimonthly|monthly|yearly|annual))?", salary)
+    if not match:
+        return None
+    amount = float(match[1].replace(",", ""))
+    unit = "annual" if match[2] == "yearly" else match[2] or "unknown"
+    candidate = pay.model_copy(update={"currency": "CAD", "maximum": amount, "unit": unit})
+    adjustment = pay_adjustment(candidate, pay_is_open(job))
+    if adjustment[1] == 100:
+        return None
+    # A quoted base rate plus shift premiums is direct evidence of a wage.
+    if (salary.startswith("Description: ") and text.count("$") == 1
+            and re.search(r"\b(?:plus|with) shift premiums?\b", text, re.I)):
+        return adjustment
+    return UNKNOWN_PAY_POINTS, 74, "unverified listing below $55,000, check employer base pay"
+
+
+def resolve_pay(result: Judgment, job: ReviewJob) -> tuple[float, int, str]:
+    open_wording = pay_is_open(job)
     if not result.conflicting_pay:
-        return pay_adjustment(result.pay, open_wording)
+        pay = result.pay
+        if pay.currency in (None, "CAD") and pay.minimum is None and pay.maximum is None:
+            if fallback := omitted_pay_cap(pay, job):
+                return fallback
+        return pay_adjustment(pay, open_wording)
 
     # Each employer figure has its own hours, period and possible exceptions.
     # Reject only if every credible figure fails, citing the highest one.
@@ -525,7 +576,7 @@ def rank(result: Judgment, pay_points: float, pay_cap: int) -> int:
 
 
 def finalize(result: Judgment, target: ReviewJob, canonical: ReviewJob) -> AIFields:
-    points, pay_cap, pay_note = resolve_pay(result, pay_is_open(canonical))
+    points, pay_cap, pay_note = resolve_pay(result, canonical)
     score = rank(result, points, pay_cap)
     notes = result.notes.strip()
     details: list[str] = []
@@ -658,15 +709,15 @@ def review_rows(store: Store, ws: gspread.Worksheet, config: ReviewConfig, *, dr
         groups.setdefault(group_key(job), []).append(job)
     policy = policy_hash(config)
     fingerprints = {job.job_id: input_hash(groups[group_key(job)]) for job in jobs}
-    eligible = [job for job in jobs if needs_review(store, job, policy)]
-    report.pending = sum(needs_review(store, job, policy) for job in rows) + len(report.failures)
+    by_id = {job.job_id: job for job in jobs}
+    eligible = [job for job in jobs if needs_review(store, job, policy, by_id)]
+    report.pending = sum(needs_review(store, job, policy, by_id) for job in rows) + len(report.failures)
     selected = sorted((job for job in eligible if job_id is None or job.job_id == job_id),
                       key=lambda job: (job.updated_at, job.job_id), reverse=True)
     selected = selected[:limit if limit is not None else config.max_per_run]
     if job_id is not None and not any(job.job_id == job_id for job in jobs):
         raise ValueError(f"Open Job ID not found: {job_id}")
     prepared: dict[str, AIFields] = {}
-    by_id = {job.job_id: job for job in jobs}
     selected_ids = {job.job_id for job in selected}
     reused: set[str] = set()  # published from an identical posting's judgment
 
@@ -815,7 +866,7 @@ def review_rows(store: Store, ws: gspread.Worksheet, config: ReviewConfig, *, dr
         report.pending = max(0, report.pending - report.reviewed)
         report.failures.append(Failure(job_id="", error=f"Backlog refresh failed: {error}"))
         return report
-    report.pending = sum(needs_review(store, job, policy) for job in current) + len(remaining.failures)
+    report.pending = sum(needs_review(store, job, policy, by_id) for job in current) + len(remaining.failures)
     return report
 
 

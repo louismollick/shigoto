@@ -293,10 +293,10 @@ def clean_text(value: object) -> str:
 
 def format_salary(row: Mapping[str, object]) -> str:
     lo, hi = row.get("min_amount"), row.get("max_amount")
-    amounts = [float(v) for v in (lo, hi) if isinstance(v, (int, float)) and math.isfinite(v)]
+    amounts = [float(v) for v in (lo, hi) if isinstance(v, (int, float)) and math.isfinite(v) and v >= 0.01]
     currency = clean(row.get("currency"))
     if not amounts:
-        return description_salary(clean_text(row.get("description")), currency or "CAD")
+        return description_salary(clean_text(row.get("description")), currency or "CAD", strict=True)
     interval = clean(row.get("interval"))
     source = clean(row.get("salary_source"))
     label = f"{source}: " if source in {"Employer", "Estimate"} else ""

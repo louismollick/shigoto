@@ -37,6 +37,26 @@ def test_linkedin_combined_query() -> None:
 
 
 @pytest.mark.parametrize(("description", "expected"), [
+    ("Base pay is part of our total compensation and is $25/hour", "25 CAD hourly"),
+    ("Salary Range: $45,000 CAD - $60,000 CAD", "45,000 - 60,000 CAD"),
+    ("Salary Range:\n$95 594,00 - $120 750,00", "95,594 - 120,750 CAD"),
+    ("Salary: $45,000 - $50 000", "45,000 - 50,000 CAD"),
+    ("Salary: $45,000 CAD - $50,000 USD", ""),
+    ("Pay: $25\n- 40 hours per week", "25 CAD"),
+    ("Pay: $25\n- 100% benefits", "25 CAD"),
+    ("Salary: $50,000\n\n- 401k", "50,000 CAD"),
+    ("Pay: $25 100 % benefits", "25 CAD"),
+    ("$24 per hour to $27 per hour", "24 - 27 CAD hourly"),
+    ("$24 an hour to $27 hourly", "24 - 27 CAD hourly"),
+    ("$24/hr to $27/hour", "24 - 27 CAD hourly"),
+    ("$24/hr to $27/hr", "24 - 27 CAD hourly"),
+    ("Salary: $90,000/yr - $115,000/yr", "90,000 - 115,000 CAD yearly"),
+    ("Salary range is $47,934$ to $62,913 CAD base per annum", "47,934 - 62,913 CAD"),
+    ("Pay range\n$60,000\n—\n$70,000 CAD", "60,000 - 70,000 CAD"),
+    ("Calgary, AB Pay Range\n\n$20.25—$20.25 CAD", "20.25 CAD"),
+    ("Pay: $25/hour - 40 hours per week", "25 CAD hourly"),
+    ("Pay: $20 - $25 401k match", "20 - 25 CAD"),
+    ("Pay: $25 100% paid benefits", "25 CAD"),
     ("Pay Rate: $23.25/hr", "23.25 CAD hourly"),
     ("**Pay Rate:** $23.25/hour", "23.25 CAD hourly"),
     ("Compensation: $23.25 - $25.50 per hour", "23.25 - 25.5 CAD hourly"),
@@ -83,6 +103,7 @@ def test_description_salary(description: str, expected: str) -> None:
 
 @pytest.mark.parametrize(("lo", "hi", "expected"), [
     (23.25, 23.25, "23.25 CAD hourly"),
+    (0, 0, "23.25 CAD hourly"), (0, 23.25, "up to 23.25 CAD hourly"),
     (23.25, 25.5, "23.25 - 25.5 CAD hourly"),
     (23.0, None, "from 23 CAD hourly"),
     (None, 23.25, "up to 23.25 CAD hourly"),
@@ -194,3 +215,28 @@ def test_workday_endpoint_and_facets() -> None:
             {"descriptor": "Canada - Burnaby", "id": "b1"}, {"descriptor": "USA - Boston", "id": "x"}]}]}]
     assert location_filter(nested, lambda s: "Burnaby" in s) == {"locations": ["b1"]}
     assert location_filter(nested, lambda s: False) is None
+
+
+@pytest.mark.parametrize("separator", [" ", "\n", "\n\n", "\r\n\r\n"])
+def test_workday_pay_after_salary_label(separator: str) -> None:
+    text = f"The salary range for this role is:{separator}$52,500.00 - $84,000.00 CAD"
+    assert description_salary(text, strict=True) == "52,500 - 84,000 CAD"
+
+
+@pytest.mark.parametrize("text", [
+    "Total compensation range for this position is: $49,000 - $79,870",
+    "Salary: $45,000 - $50 00,00", "Competitive pay\n$25 gift card monthly draw",
+    "Shift premium pay:\n$19 - $21 CAD", "Estimated salary:\n$45,000 - $50,000",
+    "Salary:\nBenefits:\n$19 - $21 CAD", "5 days\nRate:\n$50,000",
+    "Salary:\n$5,000 signing bonus", "$92,900 to $109,265\nHOURS PER WEEK",
+])
+def test_multiline_pay_requires_adjacent_base_label(text: str) -> None:
+    assert not description_salary(text, strict=True)
+
+
+def test_parenthesized_hourly_pay_after_label() -> None:
+    assert description_salary("Salary Range\n\n$23.49 - $37.78 (hourly)", strict=True) == "23.49 - 37.78 CAD hourly"
+
+
+def test_jobspy_ignores_estimated_description_pay() -> None:
+    assert not format_salary({"description": "Estimated salary: $40,000 per year."})
