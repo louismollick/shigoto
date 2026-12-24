@@ -141,7 +141,7 @@ def test_every_aggregator_must_confirm_gone(monkeypatch: MonkeyPatch, tmp_path: 
     store = Store(tmp_path / "t.db")
     for source in ["jobbank", "linkedin"]:
         store.upsert(Job(source=source, source_id=f"board:{source}", url=f"https://example.com/{source}",
-                         title="QA", company="Acme", location="Toronto", city="Toronto"), "2026-10-01T12:00:00+00:00")
+                         title="QA", company="Acme", location="Toronto", city="Toronto", description="Same posting. " * 20), "2026-10-01T12:00:00+00:00")
     store.commit()
     calls: list[SourceLink] = []
 
@@ -238,7 +238,7 @@ def test_malformed_indeed_recruit_still_answers(monkeypatch: MonkeyPatch) -> Non
 
 def add(store: Store, source: str, source_id: str, title: str) -> None:
     store.upsert(Job(source=source, source_id=source_id, url=f"https://example.com/{source_id}", title=title,
-                     company="Acme", location="Toronto", city="Toronto"), "2026-10-01T12:00:00+00:00")
+                     company="Acme", location="Toronto", city="Toronto", description="Same posting. " * 20), "2026-10-01T12:00:00+00:00")
 
 
 def test_indeed_answers_first_and_request_budget(monkeypatch: MonkeyPatch, tmp_path: Path) -> None:
@@ -393,7 +393,7 @@ def test_least_recently_checked_go_first(tmp_path: Path) -> None:
     store = Store(tmp_path / "t.db")
     add(store, "jobbank", "jb-stale", "QA A")
     store.upsert(Job(source="jobbank", source_id="jb-newer", url="https://example.com/jb-newer", title="QA B",
-                     company="Acme", location="Toronto", city="Toronto"), "2026-10-02T12:00:00+00:00")
+                     company="Acme", location="Toronto", city="Toronto", description="Same posting. " * 20), "2026-10-02T12:00:00+00:00")
     store.commit()
     now = "2026-10-06T12:00:00+00:00"
     stale = next(t.job_id for t in store.liveness_candidates(now) if t.sources[0].source_id == "jb-stale")
@@ -427,7 +427,7 @@ LEVER_URL = "https://jobs.lever.co/acme/87a54373-296e-4a28-abb2-00a601414c38"
 
 def add_apply(store: Store, source: str, source_id: str, apply_url: str) -> None:
     store.upsert(Job(source=source, source_id=source_id, url=f"https://example.com/{source_id}", title="QA",
-                     company="Acme", location="Toronto", city="Toronto", apply_url=apply_url),
+                     company="Acme", location="Toronto", city="Toronto", description="Same posting. " * 20, apply_url=apply_url),
                  "2026-10-01T12:00:00+00:00")
     store.commit()
 
@@ -607,7 +607,7 @@ def test_employer_closure_survives_aggregator_sightings(monkeypatch: MonkeyPatch
 
     def sight(now: str) -> None:
         store.upsert(Job(source="indeed", source_id="in-1", url="https://example.com/in-1", title="QA",
-                         company="Acme", location="Toronto", city="Toronto"), now)
+                         company="Acme", location="Toronto", city="Toronto", description="Same posting. " * 20), now)
         store.commit()
 
     sight("2026-10-11T11:59:59+00:00")
@@ -687,7 +687,7 @@ def test_replay_keeps_a_known_apply_url(tmp_path: Path) -> None:
     store = Store(tmp_path / "t.db")
     add_apply(store, "indeed", "in-1", LEVER_URL)
     store.upsert(Job(source="indeed", source_id="in-1", url="https://example.com/in-1", title="QA", company="Acme",
-                     location="Toronto", city="Toronto"), NOW, seen=False)
+                     location="Toronto", city="Toronto", description="Same posting. " * 20), NOW, seen=False)
     store.commit()
     assert store.visible_jobs()[0].url == LEVER_URL
     store.close()
@@ -773,7 +773,7 @@ def add_zip(store: Store, source_id: str, title: str = "QA", jid: str = "1",
             last_seen: str = "2026-10-01T12:00:00+00:00") -> str:
     store.upsert(Job(source="zip_recruiter", source_id=source_id, title=title, company="Acme",
                      url=f"https://www.ziprecruiter.com/c/Acme/Job/QA/-in-Toronto,ON?jid={jid}",
-                     location="Toronto", city="Toronto"), last_seen)
+                     location="Toronto", city="Toronto", description="Same posting. " * 20), last_seen)
     store.commit()
     return str(store.conn.execute("SELECT job_id FROM job_sources WHERE source_id=?", (source_id,)).fetchone()[0])
 
@@ -900,7 +900,7 @@ def test_zip_recruiter_never_votes_on_a_job_with_other_evidence(monkeypatch: Mon
         store.commit()
     else:
         store.upsert(Job(source=other, source_id=f"{other}-1", url="https://example.com/1", title="QA",
-                         company="Acme", location="Toronto", city="Toronto"), "2026-10-01T12:00:00+00:00")
+                         company="Acme", location="Toronto", city="Toronto", description="Same posting. " * 20), "2026-10-01T12:00:00+00:00")
         store.commit()
     calls = zip_mode(monkeypatch, {"zip_recruiter": "alive", "indeed": "gone", "linkedin": "gone", "lever": "gone"})
     monkeypatch.setattr(indeed, "check_liveness", lambda ids: {i: IndeedAnswer("gone") for i in ids})

@@ -320,7 +320,7 @@ def test_reprocess_rejected_can_merge_into_known_job_without_changing_history(tm
                                                                            monkeypatch: pytest.MonkeyPatch) -> None:
     config = config_for(tmp_path / "t.db")
     store = Store(config.db_path)
-    known = Job(source="workday", source_id="known", url="https://example.com/k", title="QA Technician",
+    known = Job(source="workday", source_id="known", url="https://jobs.dayforcehcm.com/en-US/als/site/jobs/123", title="QA Technician",
                 company="ALS Global", location="Toronto", city="Toronto")
     first, now = "2026-10-01T12:00:00+00:00", "2026-10-13T12:00:00+00:00"
     store.upsert(known, first)
@@ -328,7 +328,7 @@ def test_reprocess_rejected_can_merge_into_known_job_without_changing_history(tm
     store.backup_reviews(["Notes"], {saved.job_id: {"Notes": "Keep"}}, first)
     store.record_liveness(saved.job_id, "gone", "2026-10-04T12:00:00+00:00")
     rejected = Job(source="indeed", source_id="r", url="https://example.com/r", title="QA Technician",
-                   company="ALS Global Inc.", location="Toronto")
+                   apply_url=known.url, company="ALS Global Inc.", location="Toronto")
     store.reject(rejected, job_json(rejected), "company", first)
     store.commit()
     store.close()

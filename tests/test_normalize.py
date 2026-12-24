@@ -107,10 +107,31 @@ def test_multi_location_drops_foreign_components(location: str) -> None:
     ("Rocky View County, AB", "Calgary"), ("Cloverdale, BC", "Vancouver"), ("Mission, BC", "Vancouver"),
     ("Bowmanville, ON", "Toronto"), ("Bradford, ON", "Toronto"), ("Bradford West Gwillimbury, ON", "Toronto"),
     ("Acme (AB)", "Calgary"), ("Balzac, AB", "Calgary"),
+    ("Winchester, Ontario", "Ottawa"), ("Winchester (ON)", "Ottawa"), ("Gatineau, Québec", "Ottawa"),
+    ("Waterdown, ON", "Toronto"), ("Rexdale, ON", "Toronto"), ("Aldergrove, BC", "Vancouver"),
+    ("Milton, ON, CA", "Toronto"), ("Richmond BC", "Vancouver"), ("Vancouver (On-site)", "Vancouver"),
+    ("Milton Keynes, UK; Richmond, BC", "Vancouver"), ("Richmond VIC, Australia | Milton, ON", "Toronto"),
+    ("Cochrane, Ontario; Gatineau (QC)", "Ottawa"), ("16 Delta Drive, Toronto, ON", "Toronto"),
 ])
 def test_new_config_aliases(location: str, city: str) -> None:
     config = load_config(Path("config.yaml"))
     assert CityMatcher(config.cities).match(location) == city
+
+
+@pytest.mark.parametrize("location", [
+    "Milton Keynes, UK", "Milton Keynes", "Richmond VIC, Australia", "Richmond, VIC", "Winchester, VA",
+])
+def test_foreign_locations_rejected_even_with_searched_city(location: str) -> None:
+    cities = CityMatcher(load_config(Path("config.yaml")).cities)
+    assert cities.match(location) is None
+    assert normalize(job(location=location, city="Toronto"), cities, ["QA"], [], []) is None
+
+
+@pytest.mark.parametrize("location", [
+    "PHV - 16 Delta Drive", "Richmond (QC)", "Cochrane, ON, Canada", "Winchester, BC", "Gatineau, Ontario",
+])
+def test_street_or_wrong_province_cannot_establish_city(location: str) -> None:
+    assert CityMatcher(load_config(Path("config.yaml")).cities).match(location) is None
 
 
 @pytest.mark.parametrize("title", ["Bioanalytical Technician", "Chemical Technologist", "Food Inspector",
@@ -131,6 +152,11 @@ def test_recall_title_additions(title: str) -> None:
     "Document Management & QA Support Coordinator", "QA Support Analyst", "QC Support Analyst",
     "QA supporting manufacturing", "Laboratory Quality Support", "FSQA Process Leader",
     "Quality Specialist - Manufacturing", "QA/QC Inspector - Textiles",
+    "IPQA Inspector", "Media Prep Assistant", "Media Preparation Associate", "Primary Pkging Traceability Coord",
+    "Technicien de laboratoire conventionnel", "Technicienne en contrôle de la qualité", "Contrôle qualité",
+    "Technicien en microbiologie", "Product Trials Coordinator", "Product Release Specialist",
+    "Sanitation Verification Technician", "Pilot Plant Technician", "Shelf-Life Coordinator",
+    "Deviation Investigator", "Sensory Evaluation Technician", "Packaging Trials Coordinator",
 ])
 def test_discovery_passes_board_filter_and_normalization(title: str) -> None:
     config = load_config(Path("config.yaml"))
@@ -149,6 +175,9 @@ def test_discovery_passes_board_filter_and_normalization(title: str) -> None:
     "Customer Service Representative - Product Testing", "Sales Quality Assurance Specialist",
     "Account Management Analyst", "Account Executive - Laboratory Services", "Account Manager - Quality",
     "Application Support Analyst", "Technical Support Analyst, QA", "Production Supervisor, Aseptic Filling",
+    "IPQA Supervisor", "Software Product Release Coordinator", "Media Prep Manager",
+    "Technicien de laboratoire bilingue", "Technicien de laboratoire - temps partiel",
+    "Superviseur, contrôle qualité", "Technologue de laboratoire médical", "Adjointe administrative au laboratoire",
 ])
 def test_discovery_exceptions_do_not_override_other_exclusions(title: str) -> None:
     config = load_config(Path("config.yaml"))
@@ -255,6 +284,8 @@ SANOFI_QC_MICRO = ("Perform microbiology testing of samples using aseptic techni
     ("Senior Technologist", SANOFI_QC_MICRO, True),  # senior bench titles are an exception
     ("Production Associate", SANOFI_QC_MICRO, False),  # not a bench title
     ("Micro Market Attendant", "", False),
+    ("Media Coordinator", "", False), ("Clinical Trial Associate", "", False),
+    ("Sanitation Technician", "", False), ("Specifications Writer", "", False),
     ("Packaging Technician", "Follow GMP, HACCP and food safety rules; support quality control.", False),
 ])
 def test_bench_titles_pass_on_lab_descriptions(title: str, description: str, kept: bool) -> None:

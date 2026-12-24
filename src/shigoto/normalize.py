@@ -16,11 +16,20 @@ US_STATES = (
     "AL AK AZ AR CO CT DE FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ "
     "NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY DC"
 ).split()
-_FOREIGN_WORDS = re.compile(r"\b(united states|usa|united kingdom|england)\b")
+_FOREIGN_WORDS = re.compile(r"\b(united states|usa|united kingdom|england|uk|gb|milton keynes|australia|vic)\b")
 _US_STATE_CODE = re.compile(rf",\s*({'|'.join(US_STATES)})\b")  # case-sensitive: "Vancouver, WA"
+_PROVINCES = {
+    "ab": "alberta", "bc": "british columbia", "mb": "manitoba", "nb": "new brunswick",
+    "nl": "newfoundland and labrador", "ns": "nova scotia", "nt": "northwest territories",
+    "nu": "nunavut", "on": "ontario", "pe": "prince edward island", "qc": "quebec",
+    "sk": "saskatchewan", "yt": "yukon",
+}
+_PROVINCE_AFTER_PLACE = re.compile(
+    rf"[ ,(-]+({'|'.join(_PROVINCES)}|{'|'.join(_PROVINCES.values())})\b(?![ -]site\b)"
+)
 # Indeed switched from "Toronto, ON, CA" to "Toronto, ON, Canada" in Oct 2026; one spelling keeps
 # re-sightings from looking like edits that queue another AI review.
-_PROVINCE_CA = re.compile(r"(,\s*(?:AB|BC|MB|NB|NL|NS|NT|NU|ON|PE|QC|SK|YT)),\s*CA$")
+_PROVINCE_CA = re.compile(rf"(,\s*(?:{'|'.join(_PROVINCES).upper()})),\s*CA$")
 
 
 def fold(text: str) -> str:
@@ -29,26 +38,33 @@ def fold(text: str) -> str:
     return "".join(c for c in decomposed if not unicodedata.combining(c)).lower()
 
 
+def _foreign(place: str) -> bool:
+    lower = place.lower()
+    return "canada" not in lower and bool(_FOREIGN_WORDS.search(lower) or _US_STATE_CODE.search(place))
+
+
 class CityMatcher:
     """Maps free-form location text to one of the configured target cities."""
 
     def __init__(self, cities: list[City]) -> None:
-        self._patterns = [
-            (city.name, re.compile(r"\b(" + "|".join(re.escape(fold(n)) for n in city.match_names()) + r")\b"))
-            for city in cities
-        ]
+        self._patterns = []
+        for city in cities:
+            province = fold(city.jobspy_location.split(",")[-1].strip())
+            names = "|".join(re.escape(fold(n)) for n in city.match_names())
+            # A street like "16 Delta Drive" doesn't establish a city.
+            pattern = re.compile(rf"\b({names})\b(?!\s+(?:drive|dr|street|st|road|rd|avenue|ave)\b)")
+            self._patterns.append((city.name, province, pattern))
 
     def match(self, location: str) -> str | None:
-        components = []
-        for component in re.split(r";|\|| / |\n", location):
-            folded = fold(component)
-            foreign = _FOREIGN_WORDS.search(folded) or _US_STATE_CODE.search(component)
-            if foreign and "canada" not in folded:
-                continue
-            components.append(folded)
-        for name, pattern in self._patterns:
-            if any(pattern.search(component) for component in components):
-                return name
+        components = [fold(part) for part in re.split(r";|\|| / |\n", location) if not _foreign(part)]
+        for name, province, pattern in self._patterns:
+            for component in components:
+                for place in pattern.finditer(component):
+                    # Gatineau is across the provincial border from Ottawa.
+                    expected = "qc" if place[0] == "gatineau" else province
+                    region = _PROVINCE_AFTER_PLACE.match(component, place.end())
+                    if not region or expected not in _PROVINCES or region[1] in (expected, _PROVINCES[expected]):
+                        return name
         return None
 
 
@@ -95,13 +111,12 @@ def title_excluded(title: str, exclude: list[str], exceptions: Mapping[str, list
 
 
 def too_far(location: str, far_places: list[str]) -> bool:
-    """True when every place in the location text is a too-far town: "Guelph, ON, Canada",
+    """True when every place is foreign or a too-far town: "Guelph, ON, Canada",
     "Guelph (ON)" or "Guelph, ON; Cambridge, ON", but not "Guelph, ON; Toronto, ON" or Job Bank's
     "Guelph (ON) Mississauga (ON)"."""
     far = {fold(place) for place in far_places}
-    places = [fold(re.split(r",|\(", part)[0]).strip() for part in re.split(r";|\|| / |\n|\)\s+", location)]
-    places = [place for place in places if place]
-    return bool(far and places) and all(place in far for place in places)
+    parts = [part for part in re.split(r";|\|| / |\n|\)\s+", location) if part.strip()]
+    return bool(parts) and all(_foreign(part) or fold(re.split(r",|\(", part)[0]).strip() in far for part in parts)
 
 
 def normalize(job: Job, matcher: CityMatcher, title_keywords: list[str],

@@ -22,6 +22,7 @@ from shigoto.config import City, JobSpySite
 from shigoto.db import Store, now_iso
 from shigoto.http import proxy_url
 from shigoto.models import Job
+from shigoto.pay import _format_pay, description_salary as description_salary
 from shigoto.sources import cloudflare
 from shigoto.text import clean, clean_description, parse_date
 
@@ -288,75 +289,6 @@ def row_to_job(row: Mapping[str, object], city: str) -> Job | None:
 
 def clean_text(value: object) -> str:
     return "" if value is None or (isinstance(value, float) and math.isnan(value)) else str(value)
-
-
-_UNIT = r"hourly|hours?|hrs?|yearly|years?|annum|annually|annual|monthly|months?|weekly|weeks?|daily|days?"
-_AMOUNT = r"\d+(?:,\d{3})*(?:\.\d{1,2})?[kK]?"
-_CURRENCY = r"CAD\s*\$?|USD\s*\$?|CA\$|C\$|US\$|\$"
-_DESCRIPTION_PAY = re.compile(
-    rf"(?P<currency>{_CURRENCY})\s*(?P<lo>{_AMOUNT})(?!\d|[.,]\d)"
-    rf"(?:\s*(?:[-–—]|to)\s*(?:{_CURRENCY})?\s*(?P<hi>{_AMOUNT})(?!\d|[.,]\d))?"
-    r"\s*(?P<suffix_currency>CAD|USD)?\s*"
-    rf"(?:(?:/|per\s+|an?\s+)?(?P<unit>{_UNIT})\b)?"
-    r"\s*(?P<end_currency>CAD|USD)?",
-    re.IGNORECASE,
-)
-# Pay labels before an amount, including "hourly rate for the role is".
-_PAY_LABEL = re.compile(
-    rf"\b(?:(?P<unit>{_UNIT})\s+)?(?:base\s+)?(?P<label>pay|salary|compensation|wages?|rate)(?:\s+(?:rate|range))?"
-    r"(?:\s+for\s+(?:the|this)\s+(?:role|position|job))?"
-    r"\s*(?::|\bof|\bis|\b(?:starts?|starting)\s+(?:at|from))?\s*$",
-    re.IGNORECASE,
-)
-# Extras like "Afternoon Shift Premium $2.00/hour" in the same clause as the amount are not base pay.
-_NOT_BASE_PAY = re.compile(r"\b(?:premiums?|bonus(?:es)?|differentials?|allowances?|stipends?)\b", re.IGNORECASE)
-
-
-def _format_pay(amounts: list[float], currency: str, interval: str) -> str:
-    nums = [f"{value:,.2f}".rstrip("0").rstrip(".") for value in amounts]
-    return f"{' - '.join(dict.fromkeys(nums))} {currency}{f' {interval}' if interval else ''}"
-
-
-def description_salary(description: str, default_currency: str = "CAD") -> str:
-    """Read explicit money amounts with a pay period or an adjacent salary label.
-
-    Unlabelled amounts without a period may be bonuses or benefits, so skip them, as are
-    amounts in the same clause as a premium, bonus, differential, allowance or stipend.
-    A labelled amount without a period stays unspecified rather than guessing one.
-    """
-    text = re.sub(r"[*_]", "", description)
-    for match in _DESCRIPTION_PAY.finditer(text):
-        prefix = text[:match.start()]
-        if _NOT_BASE_PAY.search(re.split(r"[.;!?](?:\s|$)|\n", prefix)[-1]):
-            continue
-        label = _PAY_LABEL.search(prefix)
-        unit = (match["unit"] or (label and label["unit"]) or "").lower()
-        if not match["unit"] and not label:
-            continue
-        if label and label["label"].lower() == "rate" and not unit:
-            continue  # An unspecified rate can describe an expense rather than pay.
-        amounts = []
-        for raw in (match["lo"], match["hi"]):
-            if raw:
-                amounts.append(float(raw.rstrip("kK").replace(",", "")) * (1000 if raw[-1].lower() == "k" else 1))
-        if any(value <= 0 for value in amounts) or (len(amounts) == 2 and amounts[0] > amounts[1]):
-            continue
-        currency_text = (match["suffix_currency"] or match["end_currency"] or match["currency"]).upper()
-        currency = "USD" if currency_text.startswith("US") else "CAD" if currency_text.startswith("C") else default_currency
-        interval = ""
-        if unit:
-            if unit.startswith("h"):
-                interval = "hourly"
-            elif unit.startswith(("y", "a")):
-                interval = "yearly"
-            elif unit.startswith("m"):
-                interval = "monthly"
-            elif unit.startswith("w"):
-                interval = "weekly"
-            else:
-                interval = "daily"
-        return _format_pay(amounts, currency, interval)
-    return ""
 
 
 def format_salary(row: Mapping[str, object]) -> str:

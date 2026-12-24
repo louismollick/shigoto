@@ -21,6 +21,7 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import datetime
 from importlib.resources import files
+from math import floor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Literal, Self, TypeVar
@@ -35,14 +36,15 @@ from requests.exceptions import RequestException
 from shigoto.config import Config, ReviewConfig
 from shigoto.db import Store
 from shigoto.normalize import norm_company, norm_title
-from shigoto.sheets import AI_COLUMNS, open_worksheet
+from shigoto.sheets import AI_COLUMNS, APP_COLUMNS, job_row, open_worksheet
 from shigoto.text import unverified_salary
 
 log = logging.getLogger(__name__)
 INPUT_COLUMNS = ["Job ID", "Title", "Company", "Location", "Salary", "Type", "Description", "Updated At", "Status"]
 PROMPT = files("shigoto").joinpath("review_prompt.md").read_text()
-POLICY_VERSION = "3"
+POLICY_VERSION = "4"
 PAY_FLOOR = 55000
+UNKNOWN_PAY_POINTS = -2.5
 MIN_PLAUSIBLE_ANNUAL = 15000  # a smaller "annual" maximum is a mislabeled weekly or hourly figure
 NEAR_FLOOR = 0.95 * PAY_FLOOR  # screen for open offers and unknown hours only
 WITHHELD = "Notes withheld: write blocked."
@@ -66,7 +68,8 @@ Category = Literal["Food QA", "Microbiology Lab", "QC Lab", "Biotech/Pharma", "E
                    "Regulatory/Food Safety", "R&D/Product Development", "Other"]
 Decision = Literal["Recommend", "Maybe", "Reject"]
 BlockerCode = Literal["french_essential", "missing_mandatory_cert", "software_qa", "management_senior",
-                      "essential_4plus_years", "phd_required", "unrelated", "too_far", "off_hours_shift", "casual_role"]
+                      "essential_4plus_years", "phd_required", "unrelated", "too_far", "off_hours_shift", "casual_role",
+                      "internal_only"]
 ReadResult = TypeVar("ReadResult")
 
 
@@ -101,11 +104,14 @@ class Judgment(StrictModel):
     base_score: int = Field(ge=0, le=100)
     ceiling: Literal[100, 84, 79, 74, 54]
     progression: str | None = Field(min_length=1)
+    progression_path: str | None = Field(min_length=1)
+    verification: str | None = Field(pattern=r"\w", max_length=500)
     term: Literal["permanent", "short", "long", "unknown"]
     blockers: list[Blocker]
     category: Category
     notes: str = Field(min_length=1, max_length=1200)
     pay: Pay
+    conflicting_pay: list[Pay]
 
 
 class AIFields(StrictModel):
@@ -149,6 +155,8 @@ class ReviewReport(BaseModel):
 class ReviewJob:
     values: dict[str, str]
     updated_at: datetime
+    sheet_input: dict[str, str] | None = None
+    posting: str = ""
 
     @property
     def job_id(self) -> str:
@@ -158,6 +166,10 @@ class ReviewJob:
     def limited(self) -> bool:
         description = self.values["Description"].strip()
         return not description or description.endswith("[truncated]")
+
+
+class ChangedRow(RuntimeError):
+    """The job was edited or skipped before its review could be published."""
 
 
 class ReviewerUnavailable(RuntimeError):
@@ -243,9 +255,33 @@ def job_input(job: ReviewJob) -> dict[str, str]:
     return {name: job.values.get(name, "") for name in [*INPUT_COLUMNS, "City"]}
 
 
+def review_evidence(store: Store, jobs: list[ReviewJob]) -> list[ReviewJob]:
+    """Only expand the exact sheet revision. User edits and row order stay sheet-owned."""
+    saved = {job.job_id: job for job in store.visible_jobs()}
+    result = []
+    for job in jobs:
+        stored = saved.get(job.job_id)
+        if not stored:
+            if not store.conn.execute("SELECT 1 FROM jobs WHERE job_id=?", (job.job_id,)).fetchone():
+                result.append(job)
+            continue
+        if stored.status or stored.updated_at != job.values["Updated At"]:
+            continue  # waiting for sync
+        inputs = job_input(job)
+        full = dict(zip(APP_COLUMNS, job_row(stored, len(stored.description)), strict=True))
+        # Never pass another opening's pay or terms to the model on a title match.
+        keys = store.job_requisitions(job.job_id)
+        if keys:
+            posting = next(iter(keys)) if len(keys) == 1 else job.job_id
+        else:
+            posting = hashlib.sha256(json.dumps([full[k] for k in POSTING_FIELDS]).encode()).hexdigest()
+        result.append(ReviewJob({**job.values, **full}, job.updated_at, inputs, posting))
+    return result
+
+
 def group_key(job: ReviewJob) -> tuple[str, str, str]:
     return (norm_company(job.values["Company"]), norm_title(job.values["Title"]),
-            (job.values.get("City") or job.values["Location"]).casefold().strip())
+            (job.values.get("City") or job.values["Location"]).casefold().strip() + "|" + job.posting)
 
 
 def policy_hash(config: ReviewConfig) -> str:
@@ -279,7 +315,7 @@ def needs_review(store: Store, job: ReviewJob, policy: str) -> bool:
 
 def annual_pay(pay: Pay, amount: float | None) -> float | None:
     """Annual base or, for hourly pay without stated hours, a screening figure only."""
-    if amount is None or pay.currency != "CAD":
+    if amount is None or pay.currency != "CAD" or (pay.unit == "hourly" and amount > 1000):
         return None
     factor = {"annual": 1, "monthly": 12, "semimonthly": 24, "biweekly": 26, "weekly": 52,
               "hourly": 52 * (pay.weekly_hours or 40)}.get(pay.unit)
@@ -298,7 +334,8 @@ def rule_judgment(job: ReviewJob) -> Judgment | None:
         unknown = Pay(minimum=None, maximum=None, currency=None, unit="unknown", weekly_hours=None,
                       scheduled_raise_to=None, negotiable=False)
         return Judgment(canonical_job_id=job.job_id, duplicate_job_ids=[], base_score=0,
-                        ceiling=54, term="unknown", progression=None,
+                        ceiling=54, term="unknown", progression=None, progression_path=None,
+                        verification=None, conflicting_pay=[],
                         blockers=[Blocker(code="casual_role", evidence=casual.group(0))], category="Other",
                         notes=f'{SKIPPED}: the posting says "{casual.group(0)}".', pay=unknown)
     return None
@@ -430,53 +467,81 @@ def validate_references(result: Judgment, focus: ReviewJob, group: list[ReviewJo
         raise ValueError("The model did not review the requested Job ID")
 
 
-def pay_adjustment(pay: Pay, open_wording: bool) -> tuple[int, int, str]:
-    """Return ordering bonus, score ceiling and any verification needed."""
+def pay_adjustment(pay: Pay, open_wording: bool) -> tuple[float, int, str]:
+    """Rank the lower part of a range, but screen eligibility against its maximum."""
     low, high = annual_pay(pay, pay.minimum), annual_pay(pay, pay.maximum)
     top = high if high is not None else low
     if top is None or top < MIN_PLAUSIBLE_ANNUAL:
-        return 0, 100, "verify base pay"
+        return UNKNOWN_PAY_POINTS, 100, "verify base pay"
+    points = UNKNOWN_PAY_POINTS
+    if low is not None:
+        estimate = low + min(top - low, 30000) / 3
+        points = max(-8, min(8, (estimate - 60000) / (2000 if estimate < 60000 else 3000)))
     screen = pay.unit == "hourly" and pay.weekly_hours is None
     if top < PAY_FLOOR:
         flexible = high is None or (pay.negotiable and open_wording)
         later = annual_pay(pay, pay.scheduled_raise_to)
         note = f"CAD ${top:,.0f}/year" + (" at 40 h/week" if screen else "") + ", below the $55,000 floor"
         if later is not None and later >= PAY_FLOOR:
-            return 0, 74, note + ", verify scheduled increase"
+            return points, 74, note + ", verify scheduled increase"
         if top >= NEAR_FLOOR and (screen or flexible):
-            return 0, 74, note + (", verify paid hours" if screen else ", verify offer")
-        return 0, 54, note
-    if screen:
-        return 0, 100, "verify paid hours and annual base"
+            return points, 74, note + (", verify paid hours" if screen else ", verify offer")
+        return points, 54, note
     if low is None or low < PAY_FLOOR:
-        return 0, 100, "confirm at least $55,000 base"
-    return 2 if low >= 60000 else 0, 100, ""
+        return points, 100, ("verify paid hours and " if screen else "") + "confirm at least $55,000 base"
+    return points, 100, "verify paid hours and annual base" if screen else ""
+
+
+def resolve_pay(result: Judgment, open_wording: bool) -> tuple[float, int, str]:
+    if not result.conflicting_pay:
+        return pay_adjustment(result.pay, open_wording)
+
+    # Each employer figure has its own hours, period and possible exceptions.
+    # Reject only if every credible figure fails, citing the highest one.
+    offers: list[tuple[int, float, str]] = []
+    for pay in [result.pay, *result.conflicting_pay]:
+        top = annual_pay(pay, pay.maximum if pay.maximum is not None else pay.minimum)
+        if top is None or top < MIN_PLAUSIBLE_ANNUAL:
+            return UNKNOWN_PAY_POINTS, 74, "verify conflicting base pay and units"
+        _, cap, note = pay_adjustment(pay, open_wording)
+        offers.append((cap, top, note))
+    cap, _, note = max(offers, default=(74, 0.0, ""))
+    if cap == 54:
+        return UNKNOWN_PAY_POINTS, 54, "highest conflicting base pay is " + note
+    return UNKNOWN_PAY_POINTS, 74, "verify conflicting base pay" + (", " + note if note else "")
+
+
+def rank(result: Judgment, pay_points: float, pay_cap: int) -> int:
+    fit = min(result.base_score, result.ceiling)
+    cap = min(pay_cap, 29 if result.blockers else 100)
+    if fit < 55 or cap < 55:
+        return min(fit, cap)
+    if result.ceiling == 74 or result.verification or result.term == "short":
+        cap = min(cap, 74)
+    term = {"permanent": 3, "long": 1, "unknown": 0, "short": -6}[result.term]
+    growth = 5 if (result.progression or "").strip() and (result.progression_path or "").strip() else 0
+    total = 33 + 0.5 * fit + pay_points + term + growth
+    return min(max(55, floor(total + 0.5)), fit + 8, cap)
 
 
 def finalize(result: Judgment, target: ReviewJob, canonical: ReviewJob) -> AIFields:
-    """Keep small ordering preferences inside the original fit band and every stricter cap."""
-    bonus, pay_cap, pay_note = pay_adjustment(result.pay, pay_is_open(canonical))
-    base = result.base_score
-    band = 74 if base < 75 else 84 if base < 85 else 100
-    bonus += 3 if result.progression and result.progression.strip() else 0
-    bonus += 2 if result.term == "permanent" else 0
-    score = min(base + bonus if base >= 55 else base, band, result.ceiling, pay_cap)
+    points, pay_cap, pay_note = resolve_pay(result, pay_is_open(canonical))
+    score = rank(result, points, pay_cap)
     notes = result.notes.strip()
     details: list[str] = []
     if not notes:
         raise ValueError("Model notes are blank")
+    if result.verification and not result.blockers:
+        details.append(result.verification.strip().rstrip("."))
     if result.term == "short":
-        score = min(score, 74)
         details.append("short or seasonal contract")
     if pay_note and not result.blockers and (score >= 55 or pay_cap == 54):
         details.append(pay_note)
-    if result.blockers:
-        score = min(score, 29)
-        if not notes.startswith(SKIPPED):
-            evidence = result.blockers[0].evidence.strip().rstrip(".")
-            # Lead with the reason for the rejection so it isn't buried behind smaller gaps.
-            if evidence and not notes.startswith(evidence):
-                notes = f"{evidence}. {notes}"
+    if result.blockers and not notes.startswith(SKIPPED):
+        evidence = result.blockers[0].evidence.strip().rstrip(".")
+        # Lead with the reason for the rejection so it isn't buried behind smaller gaps.
+        if evidence and not notes.startswith(evidence):
+            notes = f"{evidence}. {notes}"
     decision: Decision = "Recommend" if score >= 75 else "Maybe" if score >= 55 else "Reject"
     category = result.category
     if any(blocker.code in {"unrelated", "software_qa"} for blocker in result.blockers):
@@ -513,11 +578,14 @@ def locate_job(ws: ReviewSheet, job: ReviewJob) -> tuple[dict[str, int], int]:
         raise RuntimeError(f"Expected exactly one current row for Job ID {job.job_id}")
     row_number = matches[0]
     row = ws.row_values(row_number)
-    for name, original in job_input(job).items():
+    status = columns.get("Application Status")
+    if status is not None and status < len(row) and row[status].strip().casefold() == "skip":
+        raise ChangedRow(f"Job {job.job_id} skipped during review")
+    for name, original in (job.sheet_input or job_input(job)).items():
         index = columns.get(name)
         current = row[index] if index is not None and index < len(row) else ""
         if current != original:
-            raise RuntimeError(f"Job {job.job_id} changed during review: {name}")
+            raise ChangedRow(f"Job {job.job_id} changed during review: {name}")
     return columns, row_number
 
 
@@ -540,22 +608,58 @@ def write_fields(ws: ReviewSheet, job: ReviewJob, fields: AIFields) -> None:
             raise RuntimeError(f"Review write could not be verified for {job.job_id}: {name}")
 
 
+def publish_batch(sheet: ReviewSheet, jobs: list[ReviewJob], prepared: dict[str, AIFields]) -> bool:
+    """Refresh identities immediately before a large write and verify by ID after it.
+
+    Leave changed jobs pending and publish the rest. An uncertain write is never
+    acknowledged in SQLite, so a restart can publish the cached judgments safely.
+    """
+    rows = sheet.get_all_values()
+    columns, current = read_jobs(rows, ReviewReport())
+    inputs = {job.job_id: job_input(job) for job in current}
+    for job in jobs:
+        if inputs.get(job.job_id) != (job.sheet_input or job_input(job)):
+            prepared.pop(job.job_id)
+    jobs = [job for job in jobs if job.job_id in prepared]
+    if not jobs:
+        return True
+    ids = {row[columns["Job ID"]]: i for i, row in enumerate(rows, 1) if len(row) > columns["Job ID"]}
+    try:
+        sheet.worksheet.batch_update([
+            {"range": rowcol_to_a1(ids[job.job_id], columns[name] + 1), "values": [[value]]}
+            for job in jobs for name, value in prepared[job.job_id].cells().items()
+        ], value_input_option=ValueInputOption.raw)
+    except APIError as error:
+        if error.code == 400:
+            return False  # isolate a rejected payload using the one-row retry path
+        raise
+    _, verified = read_jobs(sheet.get_all_values(), ReviewReport())
+    by_id = {job.job_id: job for job in verified}
+    for job in jobs:
+        after = by_id.get(job.job_id)
+        if (not after or job_input(after) != inputs[job.job_id]
+                or any(after.values[k] != str(v) for k, v in prepared[job.job_id].cells().items())):
+            raise RuntimeError(f"Batch review write could not be verified for {job.job_id}")
+    return True
+
+
 def review_rows(store: Store, ws: gspread.Worksheet, config: ReviewConfig, *, dry_run: bool = False,
                 job_id: str | None = None, limit: int | None = None,
                 judge: Callable[[ReviewJob, list[ReviewJob], ReviewConfig], Judgment] = run_model) -> ReviewReport:
-    """Prepare all judgments before publishing each selected row with its own call."""
+    """Prepare and persist judgments before writing the five AI cells for each job."""
     if store.sheet_rebuild_pending():
         raise RuntimeError("Finish the interrupted Sheet sync before reviewing jobs")
     report = ReviewReport()
     sheet = ReviewSheet(ws)
-    _, jobs = read_jobs(sheet.get_all_values(), report)
+    _, rows = read_jobs(sheet.get_all_values(), report)
+    jobs = review_evidence(store, rows)
     groups: dict[tuple[str, str, str], list[ReviewJob]] = {}
     for job in jobs:
         groups.setdefault(group_key(job), []).append(job)
     policy = policy_hash(config)
     fingerprints = {job.job_id: input_hash(groups[group_key(job)]) for job in jobs}
     eligible = [job for job in jobs if needs_review(store, job, policy)]
-    report.pending = len(eligible) + len(report.failures)
+    report.pending = sum(needs_review(store, job, policy) for job in rows) + len(report.failures)
     selected = sorted((job for job in eligible if job_id is None or job.job_id == job_id),
                       key=lambda job: (job.updated_at, job.job_id), reverse=True)
     selected = selected[:limit if limit is not None else config.max_per_run]
@@ -655,9 +759,8 @@ def review_rows(store: Store, ws: gspread.Worksheet, config: ReviewConfig, *, dr
     if dry_run:
         report.previews = prepared
         return report
-    # Reread the complete ID column before publication as well as before each call.
-    header = sheet.row_values(1)
-    sheet.col_values(header.index("Job ID") + 1)
+    ready_jobs = [job for job in selected if job.job_id in prepared]
+    batched = len(ready_jobs) >= 10 and publish_batch(sheet, ready_jobs, prepared)
     decisions: Counter[str] = Counter()
     for job in selected:
         ready = prepared.get(job.job_id)
@@ -666,7 +769,8 @@ def review_rows(store: Store, ws: gspread.Worksheet, config: ReviewConfig, *, dr
         fields = ready
         failure: Failure | None = None
         try:
-            write_fields(sheet, job, fields)
+            if not batched:
+                write_fields(sheet, job, fields)
         except (APIError, RequestException) as error:
             failure = Failure(job_id=job.job_id, error=str(error), original_notes=fields.notes, retry_succeeded=False)
             report.failures.append(failure)
@@ -685,6 +789,9 @@ def review_rows(store: Store, ws: gspread.Worksheet, config: ReviewConfig, *, dr
                                    (failure.model_dump_json(), job.job_id, fingerprints[job.job_id], policy))
                 store.commit()
                 continue
+        except ChangedRow as error:
+            report.failures.append(Failure(job_id=job.job_id, error=str(error), original_notes=fields.notes))
+            continue
         except RuntimeError as error:
             report.failures.append(Failure(job_id=job.job_id, error=str(error), original_notes=fields.notes))
             break  # A changed identity or an uncertain write needs inspection.
@@ -692,9 +799,12 @@ def review_rows(store: Store, ws: gspread.Worksheet, config: ReviewConfig, *, dr
                            "WHERE job_id=? AND fingerprint=? AND policy=?",
                            (fields.model_dump_json(), fields.reviewed_at, failure.error if failure else None,
                             job.job_id, fingerprints[job.job_id], policy))
-        store.commit()
+        if not batched:
+            store.commit()
         decisions[fields.decision] += 1
         report.skipped += fields.notes.startswith(SKIPPED) or job.job_id in reused
+    if batched:
+        store.commit()
     report.reviewed = sum(decisions.values())
     report.recommend, report.maybe, report.reject = (decisions[name] for name in ("Recommend", "Maybe", "Reject"))
     # Report the live backlog after writes, so changed/added rows remain visible.

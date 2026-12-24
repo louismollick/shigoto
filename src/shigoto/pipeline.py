@@ -7,7 +7,7 @@ from collections import Counter
 
 from shigoto.config import Config
 from shigoto.db import Store, now_iso
-from shigoto.enrich import enrich_descriptions
+from shigoto.enrich import enrich_descriptions, enrich_employers
 from shigoto.liveness import check_liveness, reset_robots
 from shigoto.models import Job, job_from_json, job_json
 from shigoto.normalize import CityMatcher, RejectionReason, normalize, rejection_reason
@@ -48,6 +48,7 @@ def run_once(config: Config, *, sync_sheet: bool = True, only: set[str] | None =
         store.commit()
         stats.update(enrich_descriptions(store, config))
         stats.update(check_liveness(store, config))
+        stats.update(enrich_employers(store))
         if sync_sheet:
             stats.update(sync_to_sheet(store, config))
             if config.review.enabled:
