@@ -10,6 +10,9 @@ from bs4 import BeautifulSoup
 
 _WS = re.compile(r"[ \t\r\f\v]+")
 _BLANK_LINES = re.compile(r"\n\s*\n\s*\n+")
+# All that LinkedIn holds for some mirrored Government of Canada postings.
+SHARE_BOX = ("Share this page\n\n-\nEmail\n\n-\nFacebook\n\n-\nLinkedIn®\n\n-\nTwitter\n\n"
+             "No endorsement of any products or services is expressed or implied.\n\nShare this page")
 
 
 # Old JobSpy values silently combined estimates, starts and fixed pay. Leave the description

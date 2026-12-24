@@ -10,6 +10,7 @@ from shigoto.models import SourceLink
     ("https://acme.example/job/1", "https://acme.example/job/1"),
     ("http://acme.example/job/1", "http://acme.example/job/1"),
     ("http://ca.indeed.com/job/1", ""), ("https://www.ziprecruiter.com/jobs/1", ""),
+    ("https://en-ca.whatjobs.com/coopob__cpl___1?utm_source=907", ""),
     ("javascript:alert(1)", ""), ("", ""), ("http://[broken", ""), ("not a url", ""),
 ])
 def test_external_apply_url(url: str, expected: str) -> None:

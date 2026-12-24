@@ -12,6 +12,7 @@ from shigoto.config import City, Config, SheetConfig
 from shigoto.db import Store
 from shigoto.models import Job
 from shigoto.sheets import APP_COLUMNS, CHUNK, HEADER, job_row, open_worksheet, reviewer_value, sync, sync_status
+from shigoto.text import SHARE_BOX
 
 
 class FakeWorksheet:
@@ -474,3 +475,38 @@ def test_sync_merges_duplicates_after_backing_up_both_sheet_rows(tmp_path: Path)
                         [second] + [""] * 13 + ["Applied"]])
     assert rebuild(store, ws, config_for(tmp_path / "t.db"))["jobs_merged"] == 1
     assert [row[0] for row in ws.rows[1:]] == [second] and ws.rows[1][-1] == "Applied"
+
+
+def test_saved_share_buttons_and_whatjobs_links_are_cleaned_once(tmp_path: Path) -> None:
+    path, config = tmp_path / "t.db", config_for(tmp_path / "t.db")
+    store = Store(path)
+    for source_id in ("buttons", "real"):
+        store.upsert(posting(source_id), "2026-10-01T10:00:00+00:00")
+    [buttons, real] = [store.conn.execute("SELECT job_id FROM job_sources WHERE source_id=?", (i,)).fetchone()[0]
+                       for i in ("buttons", "real")]
+    # State saved by older versions.
+    store.conn.execute("UPDATE jobs SET description=? WHERE job_id=?", (SHARE_BOX, buttons))
+    store.refresh_evidence(buttons, "2026-10-01T10:00:00+00:00")
+    store.conn.execute("UPDATE job_sources SET apply_url='https://en-ca.whatjobs.com/job__1' WHERE source_id='real'")
+    store.conn.execute("DELETE FROM meta WHERE key='repost_cleanup_v1'")
+    store.commit()
+    assert {job.job_id: job.url for job in store.visible_jobs()}[real] == "https://en-ca.whatjobs.com/job__1"
+    store.close()
+
+    ai = ["2026-10-02T10:00:00+00:00", "40", "Title only.", "Reject", "Other"]
+    rows = [HEADER + ["User Notes"]]
+    for job in Store(path).visible_jobs():  # opening the store cleans it
+        rows.append(list(map(str, job_row(job, 1000))) + ai + ["mine"])
+    store = Store(path)
+    jobs = {job.job_id: job for job in store.visible_jobs()}
+    assert jobs[buttons].description == "" and jobs[buttons].updated_at > "2026-10-02"
+    assert jobs[real].url == "https://indeed/real" and jobs[real].updated_at == "2026-10-01T10:00:00+00:00"
+
+    ws = FakeWorksheet(rows)
+    rebuild(store, ws, config)
+    rebuild(store, ws, config)  # the cleared cells become the backup
+    after = {row[0]: row[len(APP_COLUMNS):] for row in ws.rows[1:]}
+    assert after[buttons] == ["", "", "", "", "", "mine"] and after[real] == [*ai, "mine"]
+    # The rejection no longer hides the job from closure checks.
+    assert [t.job_id for t in store.liveness_candidates("2026-11-03T12:00:00+00:00")] == [buttons]
+    store.close()

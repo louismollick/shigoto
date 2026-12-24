@@ -427,7 +427,35 @@ def test_crossing_range_and_unknown_pay_require_confirmation_without_a_cap() -> 
     assert fields.score == 74 and "confirm at least" in fields.notes.lower()
     unknown = Pay(minimum=None, maximum=None, currency=None, unit="unknown", weekly_hours=None, max_weekly_hours=None,
                   scheduled_raise_to=None, negotiable=False)
-    assert finalize(judgment(pay=unknown), job, job).score == 75
+    _, [full] = read_jobs(Worksheet([record(Description="Test food samples. " * 40)]).rows, ReviewReport())
+    assert finalize(judgment(pay=unknown), full, full).score == 75
+
+
+def test_short_summary_without_pay_is_maybe_and_updates_a_saved_recommendation(tmp_path: Path) -> None:
+    summary = "Conduct produce inspections and relay findings to the sales team."
+    unknown = Pay(minimum=None, maximum=None, currency=None, unit="unknown", weekly_hours=None, max_weekly_hours=None,
+                  scheduled_raise_to=None, negotiable=False)
+    sheet = Worksheet([record(Description=summary, Salary="")])
+    store = Store(tmp_path / "t.db")
+    calls: list[str] = []
+
+    def judge(job: ReviewJob, *args: object) -> Judgment:
+        calls.append(job.job_id)
+        return judgment(pay=unknown)
+
+    score = HEADERS.index("AI Score")
+    with patch("shigoto.review.SUMMARY_CHARS", 0):  # saved before the rule existed
+        assert run(store, sheet, judge=judge).recommend == 1
+        assert sheet.rows[1][score] == "75"
+    report = run(store, sheet, judge=judge)
+    assert report.maybe == 1 and sheet.rows[1][score] == "74" and len(calls) == 1
+    assert "Only a short summary was available" in sheet.rows[1][HEADERS.index("AI Notes")]
+    assert run(store, sheet, judge=judge).reviewed == 0
+
+    # Stated pay is enough evidence, and a rejection stays a rejection.
+    _, [job] = read_jobs(Worksheet([record(Description=summary)]).rows, ReviewReport())
+    assert finalize(judgment(), job, job).score > 74
+    assert finalize(judgment(pay=unknown, base_score=25), job, job).score == 25
 
 
 def test_hard_blocker_enforced_and_notes_timestamp_are_literal() -> None:
@@ -1192,7 +1220,7 @@ def test_omitted_bureau_veritas_amount_can_use_explicit_description_rate() -> No
     ("up to 40,000 CAD yearly", 74), ("3,000 CAD monthly", 74), ("from 40,000 CAD yearly", 75),
 ])
 def test_only_screen_unverified_low_pay_when_employer_pay_missing(salary: str, expected: int) -> None:
-    _, [job] = read_jobs(Worksheet([record(Salary=salary)]).rows, ReviewReport())
+    _, [job] = read_jobs(Worksheet([record(Salary=salary, Description="Test food samples. " * 40)]).rows, ReviewReport())
     omitted = annual(None, None).model_copy(update={"unit": "unknown", "currency": None})
     assert finalize(judgment(pay=omitted), job, job).score == expected
     assert finalize(judgment(pay=annual(60000, 60000)), job, job).score == 78
@@ -1212,7 +1240,7 @@ def test_recheck_duplicate_using_canonical_salary(tmp_path: Path) -> None:
 
 def test_legacy_estimate_does_not_limit_score() -> None:
     _, [job] = read_jobs(Worksheet([record(Salary="40,000 CAD yearly",
-        Description="Estimated salary: $40,000 per year.")]).rows, ReviewReport())
+        Description="Estimated salary: $40,000 per year. " + "Test food samples. " * 40)]).rows, ReviewReport())
     omitted = annual(None, None).model_copy(update={"unit": "unknown", "currency": None})
     assert finalize(judgment(pay=omitted), job, job).score == 75
 

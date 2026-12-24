@@ -158,7 +158,9 @@ def sync(store: Store, ws: gspread.Worksheet, config: Config) -> dict[str, int]:
                 block = list(indices)
                 names = [columns[n] for n in block]
                 ws.update(
-                    [[reviewer_value(name, backed_up.get(job.job_id, {}).get(name, ""))
+                    # A job without a description is unscored, even if text since cleared was judged.
+                    [["" if raw and not job.description
+                      else reviewer_value(name, backed_up.get(job.job_id, {}).get(name, ""))
                       for name in names] for job in chunk],
                     f"{rowcol_to_a1(start, len(APP_COLUMNS) + block[0] + 1)}:"
                     f"{rowcol_to_a1(end, len(APP_COLUMNS) + block[-1] + 1)}",

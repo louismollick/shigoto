@@ -17,7 +17,7 @@ from bs4 import BeautifulSoup
 from shigoto.employer import external_apply_url, url_host
 from shigoto.http import PoliteSession, RateLimited, proxy_url
 from shigoto.models import Liveness
-from shigoto.text import html_to_text
+from shigoto.text import SHARE_BOX, html_to_text
 
 # Every request shares one IP, proxied or not, so a 429 stops LinkedIn for this run instead of
 # hammering it. Through the static proxy, 10s apart got 429 on a third of requests; 30s apart
@@ -51,13 +51,15 @@ def application_link(soup: BeautifulSoup) -> str:
 
 def fetch_description(source_id: str, on_link: Callable[[str], None] | None = None) -> tuple[str, str]:
     """Return (description, salary). Salary is LinkedIn's "Base pay range" box, which sits
-    outside the description, e.g. "CA$20.55/hr - CA$26.00/hr"; empty when not shown."""
+    outside the description, e.g. "CA$20.55/hr - CA$26.00/hr"; empty when not shown.
+    A posting that only holds SHARE_BOX has no description."""
     soup = BeautifulSoup(_session.get_text(posting_url(source_id)), "html.parser")
     if on_link and (link := application_link(soup)):
         on_link(link)
     block = soup.select_one(".show-more-less-html__markup")
     pay = soup.select_one(".compensation__salary")
-    return (html_to_text(str(block)) if block else "", pay.get_text(" ", strip=True) if pay else "")
+    text = html_to_text(str(block)) if block else ""
+    return ("" if text == SHARE_BOX else text, pay.get_text(" ", strip=True) if pay else "")
 
 
 def check_liveness(url: str, source_id: str) -> Liveness:

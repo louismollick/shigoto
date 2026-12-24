@@ -198,6 +198,15 @@ def test_failed_jobs_are_paced_before_the_next_fetch(store: Store, monkeypatch: 
     assert events == ['fetch', 2, 'fetch', 2, 'fetch']
 
 
+def test_linkedin_share_buttons_are_not_a_description(monkeypatch: MonkeyPatch) -> None:
+    from shigoto.sources import linkedin_detail
+    page = """<div class="show-more-less-html__markup">
+          Share this page<br/><br/><ul><li>Email</li><li>Facebook</li><li>LinkedIn®</li><li>Twitter<br/><br/></li></ul>No endorsement of any products or services is expressed or implied.<br/><br/>Share this page
+        </div>"""
+    monkeypatch.setattr(linkedin_detail._session, 'get_text', lambda url: page)
+    assert linkedin_detail.fetch_description('li-1') == ('', '')
+
+
 def test_linkedin_detail_reads_description_and_pay_box(monkeypatch: MonkeyPatch) -> None:
     from shigoto.sources import linkedin_detail
     page = """<div class="compensation__salary-range"><h3 class="compensation__heading">Base pay range</h3>

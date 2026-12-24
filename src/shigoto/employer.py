@@ -12,7 +12,7 @@ from urllib.parse import parse_qsl, urlsplit
 
 from shigoto.models import SourceLink
 
-_AGGREGATORS = (".indeed.com", ".ziprecruiter.com", ".linkedin.com")
+_AGGREGATORS = (".indeed.com", ".ziprecruiter.com", ".linkedin.com", ".whatjobs.com")
 _GREENHOUSE = re.compile(r"/([^/]+)/jobs/(\d+)/?")
 _LEVER = re.compile(r"/([^/]+)/([0-9a-f]{8}-[0-9a-f-]{27})(?:/.*)?")
 _ORACLE = re.compile(r"/hcmUI/CandidateExperience/[^/]+/sites/([^/]+)/(?:job|jobs/preview|requisitions/preview)/(\d+)/?")

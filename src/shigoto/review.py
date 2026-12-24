@@ -48,6 +48,7 @@ POLICY_VERSION = "4"
 PAY_FLOOR = 55000
 UNKNOWN_PAY_POINTS = -2.5
 NEAR_FLOOR = 0.95 * PAY_FLOOR  # screen for open offers and unknown hours only
+SUMMARY_CHARS = 600  # Reposters' rewrites run shorter; real short ads (Job Bank) state pay or run longer.
 WITHHELD = "Notes withheld: write blocked."
 # Require corroborating language before accepting the model's negotiable flag.
 _NEGOTIABLE = re.compile(
@@ -551,6 +552,9 @@ def resolve_pay(result: Judgment, job: ReviewJob) -> tuple[float, int, str]:
         if pay.currency in (None, "CAD") and pay.minimum is None and pay.maximum is None:
             if fallback := omitted_pay_cap(pay, job):
                 return fallback
+        # A reposter's summary can drop the pay and hours that would reject the full ad.
+        if pay.minimum is None and pay.maximum is None and len(job.values["Description"].strip()) < SUMMARY_CHARS:
+            return UNKNOWN_PAY_POINTS, 74, "only a short summary was available, check pay and hours"
         return pay_adjustment(pay, open_wording)
 
     # Each employer figure has its own hours, period and possible exceptions.
