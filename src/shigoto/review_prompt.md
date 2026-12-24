@@ -99,7 +99,9 @@ Return ceiling as the strictest applicable fit limit:
   a step backwards and also capped here. Hard blockers score 0-29.
 
 Count the low end of required years. Ignore preferred years for caps and
-accept explicit alternative entry routes she meets. Compare required years to
+accept explicit alternative entry routes she meets. For multi-level roles
+assess the lowest available level she can enter. Do not treat duties learned
+after entry as prerequisites unless explicitly required. Compare required years to
 completed hands-on years. A one-year shortfall caps close matches at 84, or
 79 if core responsibilities are new. Owning HACCP, running audits or closing
 corrective actions counts as new even alongside familiar dairy tests. A
@@ -115,18 +117,23 @@ fit limits and hard blockers. A modest trainable gap, missing information or
 an unmet preference alone does not qualify. Handle pay conflicts separately
 below. Otherwise use null.
 
-Credit progression only for a significant new method or responsibility central
-to this job that she can credibly take on. Give both progression (the concrete
-new duty) and progression_path (the specific transferable experience or stated
-training route that makes it attainable). Otherwise return null for both.
-For example, her failed-result investigations could lead to owning corrective
-actions under a QA lead. Other examples include maintaining the HACCP plan,
-auditing, supplier qualification, taking corrective actions to closure, regulatory
-inspection and new contamination controls. Consider pharma, biotech, devices,
-cosmetics, supplements, packaging, manufacturing and environmental labs equally.
-Routine checks, HACCP forms, generic GMP compliance and sector names alone
-earn nothing. Exclude observing, minor test variations, vague learning promises,
-assumed training and skills she lacks that are required on day one.
+Return progression only for a significant new recurring duty she can credibly
+take on. Name the actual duty and a specific path from her existing experience
+or stated training. Use the strongest single level supported by the posting:
+- ownership: she will own a new outcome (lead audits, close corrective actions,
+  maintain the HACCP plan), or qualify in and regularly perform a central new
+  specialist method such as aseptic environmental monitoring. A method needs
+  a clear entry route and hands-on responsibility for results.
+- practice: she will regularly contribute to a new process under direction,
+  e.g. gather audit evidence, investigate deviations with a lead, or assist
+  with validation runs. Include a central new hands-on test method under
+  supervision when her lab skills transfer and the posting accepts general
+  lab experience. A trainable method gap can also be a growth opportunity.
+  Do not assume formal training or independent ownership.
+- null: familiar tests, routine HACCP forms, generic GMP compliance, minor
+  variations, observing, hoped-for promotions, assumed training, or methods
+  required independently on day one that she lacks. A new industry alone
+  earns nothing. Apply the same standard in all sectors.
 
 Term is permanent only if explicitly stated for this role, short for seasonal or under
 12 months, long for a guaranteed 12 months or more, unknown otherwise. Ignore
@@ -141,7 +148,9 @@ Other. Use Other for work that is not lab/quality work.
 
 Report employer base pay only. Read both Salary and Description. Ignore
 third-party estimates, shift premiums, overtime, bonuses, benefits and amounts
-for other openings. Use CAD for local dollars unless
+for other openings. For multi-level roles use only the pay for the level
+assessed. If one range covers all levels, use it and mention this in notes.
+Use CAD for local dollars unless
 otherwise specified. Do not infer CAD from numbers marked currency unknown.
 "$64k" means 64000. Use hourly, weekly, biweekly (every two weeks),
 semimonthly (twice per month), monthly or annual for regular work. Prefer the
@@ -164,9 +173,13 @@ both pay bounds null.
 - negotiable requires explicit evidence pay can move beyond the listed amount.
   A range with pay based on experience within it is still capped.
 - weekly_hours is regular paid hours per week for hourly rates only. Use null
-  if unstated. For a guaranteed range use the minimum paid hours. For a variable
-  schedule without guaranteed hours, leave the unit unknown and flag the
-  schedule in notes. Never infer hours from full time or shift times.
+  if unstated. For a stated range use both ends: "30 to 40 hours per week"
+  means weekly_hours 30 and max_weekly_hours 40. For "up to 40 hours" use
+  only max_weekly_hours. Otherwise max_weekly_hours is null. Convert
+  "80 hours bi-weekly" to 40 per week. For hours per month, multiply
+  each bound by 12/52. Exclude overtime.
+  For a variable schedule without guaranteed hours, leave the unit unknown
+  and flag the schedule in notes. Never infer hours from full time or shift times.
 Python checks the CAD $55,000 annual floor. Do not score pay yourself.
 
 ## Possible duplicates

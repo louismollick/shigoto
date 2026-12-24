@@ -213,3 +213,18 @@ def test_search_since_overlaps_last_complete_pass(store: Store) -> None:
     assert jb.search_since(store) is None
     store.set_meta(jb.HTML_SEARCH_LAST_SUCCESS, '2026-10-13T16:00:00+00:00')
     assert jb.search_since(store) == date(2026, 10, 11)
+
+
+def test_native_offer_keeps_paid_hours_term_and_shift(monkeypatch: MonkeyPatch) -> None:
+    monkeypatch.setattr(jb._session, 'get_text', lambda url: '''
+        <div class="job-posting-details-body">
+          <span property="baseSalary"><span property="currency" class="hidden">$</span>38.04
+            <span property="unitText" class="hidden">HOUR</span> hourly /
+            <span property="workHours">30 to 40 hours per week</span></span>
+          <span property="employmentType">Permanent employment<span>Full time</span></span>
+          <span property="specialCommitments">Day, , 09:00 to 17:00</span>
+        </div>
+        <div class="job-posting-detail-requirements"><p>Test samples.</p></div>''')
+    assert jb.fetch_description('https://www.jobbank.gc.ca/jobsearch/jobposting/1') == (
+        'Salary: $38.04 hourly / 30 to 40 hours per week\nEmployment: Permanent employment Full time\n'
+        'Schedule: Day, 09:00 to 17:00\nTest samples.')
