@@ -233,7 +233,11 @@ def ups_liveness(url: str, source_id: str) -> Liveness:
             return False
         detail, _ = json.JSONDecoder().raw_decode(page, match.end())
         job = detail["data"]["job"]
-        return (job["jobSeqNo"], job["postingStatus"]) == (source_id, "OPEN")
+        if job["jobSeqNo"] != source_id:
+            return False
+        # Some live Canadian postings leave the status blank but still offer an application.
+        status: str = job["postingStatus"]
+        return status == "OPEN" or (status == "" and bool(job["applyUrl"]))
 
     return posting_liveness(_session, url, is_open, allow_redirects=False)
 

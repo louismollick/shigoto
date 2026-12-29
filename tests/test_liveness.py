@@ -949,10 +949,17 @@ def test_smartrecruiters_failure_preserves_pay_until_confirmed_removed(tmp_path:
     assert store.visible_jobs()[0].salary == ""
 
 
-def test_ups_other_open_job_is_inconclusive(monkeypatch: MonkeyPatch) -> None:
-    data = {"jobDetail": {"data": {"job": {"jobSeqNo": "other", "postingStatus": "OPEN"}}}}
+@pytest.mark.parametrize("code,status,apply_url,expected", [
+    ("other", "OPEN", "", "unknown"),
+    (UPS_ID, "", "https://example.com/apply", "alive"),
+    (UPS_ID, "", "", "unknown"),
+    (UPS_ID, "CLOSED", "https://example.com/apply", "unknown"),
+])
+def test_ups_job_detail(monkeypatch: MonkeyPatch, code: str, status: str, apply_url: str, expected: str) -> None:
+    job = {"jobSeqNo": code, "postingStatus": status, "applyUrl": apply_url}
+    data = {"jobDetail": {"data": {"job": job}}}
     monkeypatch.setattr(ats._session, "request", lambda *args, **kwargs: response(UPS_URL, data, 200))
-    assert ats.ups_liveness(UPS_URL, UPS_ID) == "unknown"
+    assert ats.ups_liveness(UPS_URL, UPS_ID) == expected
 
 
 def test_filled_ups_job_overrides_live_indeed(monkeypatch: MonkeyPatch, tmp_path: Path) -> None:
