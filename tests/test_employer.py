@@ -43,7 +43,19 @@ def test_recognized_ats_urls(url: str, expected: SourceLink) -> None:
     assert employer_link(url) == expected
 
 
+@pytest.mark.parametrize("locale,suffix", [("ca/en", "ENCA"), ("ca/fr", "FRCA")])
+def test_ups_canadian_job_pages(locale: str, suffix: str) -> None:
+    code = "UPBUPSGLOBALR26040439EXTERNAL" + suffix
+    url = f"https://www.jobs-ups.com/{locale}/job/{code}/QA-Specialist"
+    assert employer_link(url) == SourceLink("ups", code, url)
+    short = f"https://www.jobs-ups.com/{locale}/job/R26040439/Sp%C3%A9cialiste-QA"
+    assert employer_link(short) == SourceLink("ups", code, short)
+
+
 @pytest.mark.parametrize("url", [
+    "https://www.jobs-ups.com/global/en/job/UPBUPSGLOBALR26040439EXTERNALFRCA/QA-Specialist",
+    "https://www.jobs-ups.com/global/en/job/search",
+    "https://other.example/global/en/job/UPBUPSGLOBALR26040439EXTERNALENGLOBAL/QA-Specialist",
     "https://careers.acme.example/job/1",
     "https://grnh.se/tkcmcz681us",  # a shortlink hides the board and posting IDs
     "https://a.fa.ocs.oraclecloud.com/hcmUI/CandidateExperience/en/job/14489",  # no site ID to ask with

@@ -8,7 +8,9 @@ again for every source) so we skip detail fetches for irrelevant postings.
 
 from __future__ import annotations
 
+import json
 import logging
+import re
 from collections.abc import Callable, Iterator
 from typing import Any
 
@@ -221,6 +223,23 @@ class SmartRecruitersSource:
             posted_date=parse_date(posting.get("releasedDate")),
             job_type=clean((posting.get("typeOfEmployment") or {}).get("label")),
         )
+
+
+def ups_liveness(url: str, source_id: str) -> Liveness:
+    # UPS returns 410 for filled jobs, sometimes with stale JobPosting metadata.
+    def is_open(response: requests.Response) -> bool:
+        page = response.text
+        if not (match := re.search(r'"jobDetail"\s*:\s*(?=\{)', page)):
+            return False
+        detail, _ = json.JSONDecoder().raw_decode(page, match.end())
+        job = detail["data"]["job"]
+        if job["jobSeqNo"] != source_id:
+            return False
+        # Some live Canadian postings leave the status blank but still offer an application.
+        status: str = job["postingStatus"]
+        return status == "OPEN" or (status == "" and bool(job["applyUrl"]))
+
+    return posting_liveness(_session, url, is_open, allow_redirects=False)
 
 
 def jazzhr_liveness(url: str, source_id: str) -> Liveness:
