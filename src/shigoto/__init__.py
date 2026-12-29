@@ -4,6 +4,7 @@ CLI:
   shigoto run [--no-sheet] [--only linkedin,indeed,...]   one run, then exit
   shigoto reprocess [--no-sheet]                      replay saved source records
   shigoto review [--dry-run] [--job ID] [--limit N]     review without scraping or rebuilding
+  shigoto rescore [--pause]                            start or pause rescoring for the current policy
   shigoto serve                                            run every `interval_hours`, ticking in between
 """
 
@@ -22,7 +23,7 @@ from pathlib import Path
 from shigoto.config import Config, load_config
 from shigoto.db import Store
 from shigoto.pipeline import reprocess, run_once, tick
-from shigoto.review import review
+from shigoto.review import policy_hash, review
 
 log = logging.getLogger("shigoto")
 REVIEW_RETRY = timedelta(hours=1)
@@ -46,7 +47,8 @@ def run_lock(config: Config) -> Iterator[None]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(prog="shigoto")
-    parser.add_argument("command", choices=["run", "serve", "reprocess", "review"])
+    parser.add_argument("command", choices=["run", "serve", "reprocess", "review", "rescore"])
+    parser.add_argument("--pause", action="store_true", help="pause policy rescoring after the current batch")
     parser.add_argument("--config", type=Path, default=Path(os.environ.get("SHIGOTO_CONFIG", "config.yaml")))
     parser.add_argument("--no-sheet", action="store_true", help="skip the Google Sheets sync")
     parser.add_argument("--only", help="comma-separated source names, e.g. indeed,jobbank")
@@ -62,9 +64,19 @@ def main() -> None:
     only = set(args.only.split(",")) if args.only else None
     if args.command != "review" and (args.dry_run or args.job or args.limit is not None):
         parser.error("--dry-run, --job and --limit are only supported by review")
-    if args.command == "review" and (args.no_sheet or args.only):
-        parser.error("review does not support --no-sheet or --only")
-    if args.command == "serve":
+    if args.pause and args.command != "rescore":
+        parser.error("--pause requires rescore")
+    if args.command in {"review", "rescore"} and (args.no_sheet or args.only):
+        parser.error(f"{args.command} does not support --no-sheet or --only")
+    if args.command == "rescore":
+        store = Store(config.db_path)
+        try:
+            store.set_meta("rescore_policy", "" if args.pause else policy_hash(config.review))
+            store.commit()
+        finally:
+            store.close()
+        print("Rescoring paused after any active batch." if args.pause else "Rescoring enabled for the next review.")
+    elif args.command == "serve":
         serve(config, sync_sheet=not args.no_sheet)
     else:
         with run_lock(config):

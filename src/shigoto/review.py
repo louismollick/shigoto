@@ -137,6 +137,7 @@ class ReviewReport(BaseModel):
     maybe: int = 0
     reject: int = 0
     pending: int = 0
+    held: int = 0
     failures: list[Failure] = Field(default_factory=list)
     # Populated only for dry runs so proposed scores/notes can be inspected.
     previews: dict[str, AIFields] = Field(default_factory=dict)
@@ -144,7 +145,7 @@ class ReviewReport(BaseModel):
     def stats(self) -> dict[str, int]:
         return {"ai_reviewed": self.reviewed, "ai_skipped": self.skipped, "ai_recommend": self.recommend,
                 "ai_maybe": self.maybe, "ai_reject": self.reject, "ai_pending": self.pending,
-                "ai_errors": len(self.failures)}
+                "ai_held": self.held, "ai_errors": len(self.failures)}
 
 
 @dataclass(frozen=True)
@@ -289,34 +290,50 @@ def input_hash(group: list[ReviewJob]) -> str:
                                     sort_keys=True).encode()).hexdigest()
 
 
-def needs_review(store: Store, job: ReviewJob, policy: str,
-                 by_id: dict[str, ReviewJob] | None = None) -> bool:
+def review_reason(store: Store, job: ReviewJob, policy: str,
+                  by_id: dict[str, ReviewJob] | None = None) -> Literal["fresh", "policy"] | None:
     # Never judge a title alone. A blank row waits, unscored, until a detail fetch fills it.
     if not job.values["Description"].strip():
-        return False
+        return None
     # Updated At moves when this job's own content changes. Its duplicates changing or closing
     # doesn't requeue it: that re-judged whole groups of unchanged jobs for no change in outcome.
     try:
         if timestamp(job.values["AI Reviewed At"]) < job.updated_at:
-            return True
+            return "fresh"
     except ValueError:
-        return True
-    # Legacy scores are re-reviewed once. Prompt/model changes reset
-    # that version without a future cutoff that repeatedly selects the same rows.
-    # A result written before this content doesn't count: a run can die between the Sheet and SQLite.
+        return "fresh"
+    # Check the latest publication before decoding it. Older policies used different schemas.
     saved = store.conn.execute(
-        """SELECT result, fields FROM ai_results WHERE job_id=? AND policy=? AND written_at IS NOT NULL
-           AND julianday(written_at) >= julianday(?) ORDER BY julianday(written_at) DESC LIMIT 1""",
-        (job.job_id, policy, job.values["Updated At"])).fetchone()
+        """SELECT policy, result, fields FROM ai_results WHERE job_id=? AND written_at IS NOT NULL
+           AND julianday(written_at) >= julianday(?) ORDER BY julianday(written_at) DESC, rowid DESC LIMIT 1""",
+        (job.job_id, job.values["Updated At"])).fetchone()
     if saved is None:
-        return True
+        return "fresh"
+    if saved["policy"] != policy:
+        return "policy"
     # Reapply a tighter floor to cached evidence without rejudging unaffected jobs.
     score = AIFields.model_validate_json(saved["fields"]).score
     if score < 55:
-        return False
+        return None
     result = Judgment.model_validate_json(saved["result"])
     canonical = (by_id or {}).get(result.canonical_job_id, job)
-    return score > resolve_pay(result, canonical)[1]
+    return "fresh" if score > resolve_pay(result, canonical)[1] else None
+
+
+def review_queue(store: Store, rows: list[ReviewJob], policy: str, by_id: dict[str, ReviewJob],
+                 report: ReviewReport) -> list[ReviewJob]:
+    fresh, backlog = [], []
+    for job in rows:
+        reason = review_reason(store, job, policy, by_id)
+        if reason == "fresh":
+            fresh.append(job)
+        elif reason == "policy":
+            backlog.append(job)
+    rescore = store.get_meta("rescore_policy") == policy
+    report.held = 0 if rescore else len(backlog)
+    queue = fresh + (backlog if rescore else [])
+    report.pending = len(queue) + len(report.failures)
+    return queue
 
 
 def annual_pay(pay: Pay, amount: float | None, *, screen: bool = False) -> float | None:
@@ -741,10 +758,10 @@ def review_rows(store: Store, ws: gspread.Worksheet, config: ReviewConfig, *, dr
     policy = policy_hash(config)
     fingerprints = {job.job_id: input_hash(groups[group_key(job)]) for job in jobs}
     by_id = {job.job_id: job for job in jobs}
-    eligible = [job for job in jobs if needs_review(store, job, policy, by_id)]
-    report.pending = sum(needs_review(store, job, policy, by_id) for job in rows) + len(report.failures)
-    selected = sorted((job for job in eligible if job_id is None or job.job_id == job_id),
-                      key=lambda job: (job.updated_at, job.job_id), reverse=True)
+    rows.sort(key=lambda job: (job.updated_at, job.job_id), reverse=True)
+    eligible = review_queue(store, rows, policy, by_id, report)
+    selected = [by_id[job.job_id] for job in eligible if job.job_id in by_id
+                and (job_id is None or job.job_id == job_id)]
     selected = selected[:limit if limit is not None else config.max_per_run]
     if job_id is not None and not any(job.job_id == job_id for job in jobs):
         raise ValueError(f"Open Job ID not found: {job_id}")
@@ -752,7 +769,7 @@ def review_rows(store: Store, ws: gspread.Worksheet, config: ReviewConfig, *, dr
     selected_ids = {job.job_id for job in selected}
     reused: set[str] = set()  # published from an identical posting's judgment
 
-    def prepare(job: ReviewJob, result: Judgment, *, cached: bool) -> None:
+    def prepare(job: ReviewJob, result: Judgment, *, cached: bool = False, fresh: bool = False) -> None:
         group = groups[group_key(job)]
         fingerprint = fingerprints[job.job_id]
         validate_references(result, job, group)
@@ -776,6 +793,17 @@ def review_rows(store: Store, ws: gspread.Worksheet, config: ReviewConfig, *, dr
             members = {result.canonical_job_id, *result.duplicate_job_ids, *prior.duplicate_job_ids}
             result = prior.model_copy(update={"duplicate_job_ids": sorted(members - {prior.canonical_job_id})})
             validate_references(result, job, group)
+        elif fresh:
+            # Check the decision after resolving duplicate conflicts, since canonical pay can cap it.
+            fields = finalize(result, job, by_id[result.canonical_job_id])
+            first = confirmations.pop(job.job_id, None)
+            if fields.decision == "Recommend":
+                if first is None:
+                    # Use the same queue so provider failures also stop new confirmation calls.
+                    confirmations[job.job_id] = result
+                    pending.insert(0, (group_key(job), job))
+                    return
+                result = first
         canonical = by_id[result.canonical_job_id]
         for target_id in {result.canonical_job_id, *result.duplicate_job_ids}:
             target = by_id[target_id]
@@ -785,7 +813,7 @@ def review_rows(store: Store, ws: gspread.Worksheet, config: ReviewConfig, *, dr
             if not dry_run:
                 existing = store.conn.execute("SELECT result FROM ai_results WHERE job_id=? AND fingerprint=? AND policy=?",
                                               (target_id, fingerprints[target_id], policy)).fetchone()
-                if target_id not in selected_ids and existing and existing["result"] == result.model_dump_json():
+                if target_id not in selected_ids and existing:
                     continue
                 save_result(store, target, fingerprints[target_id], policy, result, fields)
 
@@ -794,6 +822,7 @@ def review_rows(store: Store, ws: gspread.Worksheet, config: ReviewConfig, *, dr
     workers = 5 if config.provider == "codex" else 1
     pending = [(group_key(job), job) for job in selected]
     running: dict[Future[Judgment], ReviewJob] = {}
+    confirmations: dict[str, Judgment] = {}
     stopped = False
     with ThreadPoolExecutor(max_workers=workers) as pool:
         while pending or running:
@@ -813,10 +842,10 @@ def review_rows(store: Store, ws: gspread.Worksheet, config: ReviewConfig, *, dr
                     if cached:
                         prepare(job, Judgment.model_validate_json(cached["result"]), cached=True)
                     elif (twin := twin_judgment(store, job, group, policy, fingerprints)) is not None:
-                        prepare(job, twin, cached=False)
+                        prepare(job, twin)
                         reused.add(job.job_id)
                     elif (rule := rule_judgment(job)) is not None:
-                        prepare(job, rule, cached=False)
+                        prepare(job, rule)
                     elif any(f.done() for f in running):
                         # A provider failure may have arrived during lookup. Handle it before submitting.
                         pending.insert(index, (key, job))
@@ -832,7 +861,7 @@ def review_rows(store: Store, ws: gspread.Worksheet, config: ReviewConfig, *, dr
             for future in done:
                 job = running.pop(future)
                 try:
-                    prepare(job, future.result(), cached=False)
+                    prepare(job, future.result(), fresh=True)
                 except ReviewerUnavailable as error:
                     stopped = True  # Drain calls already in flight but spend no more quota.
                     report.failures.append(Failure(job_id=job.job_id, error=str(error)))
@@ -897,7 +926,8 @@ def review_rows(store: Store, ws: gspread.Worksheet, config: ReviewConfig, *, dr
         report.pending = max(0, report.pending - report.reviewed)
         report.failures.append(Failure(job_id="", error=f"Backlog refresh failed: {error}"))
         return report
-    report.pending = sum(needs_review(store, job, policy, by_id) for job in current) + len(remaining.failures)
+    review_queue(store, current, policy, by_id, remaining)
+    report.pending, report.held = remaining.pending, remaining.held
     return report
 
 

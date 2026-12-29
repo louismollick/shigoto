@@ -20,7 +20,7 @@ from shigoto.db import Store
 from shigoto.models import Job
 from shigoto.review import (
     PROMPT, Blocker, Judgment, Pay, ReviewerUnavailable, ReviewJob, ReviewReport, ReviewSheet, WITHHELD,
-    job_data, finalize, needs_review, pay_adjustment, policy_hash, read_jobs, review_rows, rule_judgment,
+    job_data, finalize, review_reason, pay_adjustment, policy_hash, read_jobs, review_rows, rule_judgment,
     run_claude, run_codex, timestamp,
 )
 from shigoto.sheets import AI_COLUMNS
@@ -113,13 +113,57 @@ def test_all_rows_newest_updated_first_with_offsets_and_closed_skipped(tmp_path:
         return judgment(job.job_id)
 
     report = run(Store(tmp_path / "t.db"), sheet, ReviewConfig(max_per_run=1), judge=judge)
-    assert calls == ["newer"]
+    assert calls == ["newer", "newer"]
     assert report.reviewed == report.recommend == report.pending == 1
     assert len(sheet.writes) == 1 and len(sheet.writes[0]) == 5
     for update in sheet.writes[0]:
         row, column = a1_to_rowcol(str(update["range"]))
         assert row == 3 and HEADERS[column - 1] in AI_COLUMNS
     assert sheet.rows[2][0] == "Never change this" and sheet.rows[3][HEADERS.index("AI Score")] == ""
+
+
+@pytest.mark.parametrize(("first", "second", "score"), [(85, 60, 62), (85, 95, 75), (83, None, 74)])
+def test_only_recommendations_need_confirmation(tmp_path: Path, first: int, second: int | None, score: int) -> None:
+    sheet = Worksheet([record()])
+    calls: list[str] = []
+
+    def judge(job: ReviewJob, group: list[ReviewJob], config: ReviewConfig) -> Judgment:
+        calls.append(job_data(job, group))
+        if len(calls) == 1:
+            return judgment(base_score=first, notes="First")
+        assert second is not None and len(calls) == 2
+        return judgment(base_score=second, notes="Second")
+
+    report = run(Store(tmp_path / "t.db"), sheet, judge=judge)
+    assert report.reviewed == 1 and sheet.rows[1][HEADERS.index("AI Score")] == str(score)
+    assert calls == [calls[0]] * (1 if second is None else 2)
+    assert sheet.rows[1][HEADERS.index("AI Notes")] == ("Second" if second == 60 else "First")
+
+
+def test_failed_confirmation_leaves_no_cached_or_published_result(tmp_path: Path) -> None:
+    store = Store(tmp_path / "t.db")
+    sheet = Worksheet([record()])
+    with patch("shigoto.review.run_model", side_effect=[judgment(), ReviewerUnavailable("limit")]) as judge:
+        report = run(store, sheet, judge=judge)
+    assert report.pending == 1 and report.failures and not sheet.writes
+    assert not store.conn.execute("SELECT 1 FROM ai_results").fetchone()
+    assert run(store, sheet, judge=lambda *_: judgment(base_score=60)).maybe == 1
+
+
+def test_new_job_precedes_newer_rescore_even_with_manual_limit(tmp_path: Path) -> None:
+    store = Store(tmp_path / "t.db")
+    sheet = Worksheet([record()])
+    run(store, sheet, judge=lambda *_: judgment())
+    config = ReviewConfig(model="new")
+    store.set_meta("rescore_policy", policy_hash(config))
+    add_row(sheet, record("new", Company="Other", **{"Updated At": "2026-01-01T10:00:00-05:00"}))
+    report = review_rows(store, cast(gspread.Worksheet, sheet), config, limit=1, dry_run=True,
+                         judge=lambda job, *_: judgment(job.job_id))
+    assert list(report.previews) == ["new"] and report.pending == 2
+    store.set_meta("rescore_policy", "")
+    report = review_rows(store, cast(gspread.Worksheet, sheet), config, limit=2, dry_run=True,
+                         judge=lambda job, *_: judgment(job.job_id))
+    assert list(report.previews) == ["new"] and report.pending == report.held == 1
 
 
 def test_legacy_reviews_reset_once_per_policy_and_input(tmp_path: Path) -> None:
@@ -133,14 +177,18 @@ def test_legacy_reviews_reset_once_per_policy_and_input(tmp_path: Path) -> None:
 
     assert run(store, sheet, judge=judge).reviewed == 1
     assert run(store, sheet, judge=judge).reviewed == 0
+    store.conn.execute("""UPDATE ai_results SET result='{"progression": null}'""")
     with patch("shigoto.review.PROMPT", PROMPT + "\nRevised evidence rules."):
+        held = run(store, sheet, judge=judge)
+        assert held.held == 1 and held.pending == held.reviewed == 0
+        store.set_meta("rescore_policy", policy_hash(ReviewConfig()))
         assert run(store, sheet, judge=judge).reviewed == 1
         assert run(store, sheet, judge=judge).reviewed == 0
-    assert run(store, sheet, ReviewConfig(model="other-model"), judge=judge).reviewed == 1
+    assert run(store, sheet, ReviewConfig(model="other-model"), judge=judge).held == 1
     sheet.rows[1][HEADERS.index("Salary")] = "$65,000 CAD/year"
     sheet.rows[1][HEADERS.index("Updated At")] = "2099-01-01T00:00:00-05:00"
     assert run(store, sheet, ReviewConfig(model="other-model"), judge=judge).reviewed == 1
-    assert len(calls) == 4
+    assert len(calls) == 6
 
 
 def test_published_rejection_immediately_stops_closure_requests(tmp_path: Path) -> None:
@@ -167,7 +215,7 @@ def test_stale_review_timestamp_requires_review_even_with_published_cache(tmp_pa
     run(store, sheet, judge=lambda *args: judgment())
     sheet.rows[1][HEADERS.index("AI Reviewed At")] = "2026-10-08T09:59:59-05:00"
     _, [job] = read_jobs(sheet.rows, ReviewReport())
-    assert needs_review(store, job, policy_hash(ReviewConfig()))
+    assert review_reason(store, job, policy_hash(ReviewConfig()))
 
 
 @pytest.mark.parametrize("bad", ["", "2026-10-08T15:00:00", "broken"])
@@ -469,7 +517,7 @@ def test_short_summary_without_pay_is_maybe_and_updates_a_saved_recommendation(t
         assert run(store, sheet, judge=judge).recommend == 1
         assert sheet.rows[1][score] == "75"
     report = run(store, sheet, judge=judge)
-    assert report.maybe == 1 and sheet.rows[1][score] == "67" and len(calls) == 1
+    assert report.maybe == 1 and sheet.rows[1][score] == "67" and len(calls) == 2
     assert "Only a short summary was available" in sheet.rows[1][HEADERS.index("AI Notes")]
     assert run(store, sheet, judge=judge).reviewed == 0
 
@@ -509,7 +557,7 @@ def test_confirmed_duplicates_share_score_and_category_but_separate_openings_do_
         return judgment("complete", duplicate_job_ids=["short"])
 
     report = run(Store(tmp_path / "t.db"), sheet, judge=judge)
-    assert report.reviewed == 3 and len(calls) == 2
+    assert report.reviewed == 3 and len(calls) == 3
     assert sheet.rows[1][HEADERS.index("AI Notes")].startswith("Duplicate of complete.")
     assert sheet.rows[1][HEADERS.index("AI Score")] == sheet.rows[2][HEADERS.index("AI Score")] == "77"
     assert sheet.rows[3][HEADERS.index("AI Score")] == "71"
@@ -663,7 +711,7 @@ def test_codex_overlaps_five_groups_and_reuses_the_first_twin(tmp_path: Path) ->
         return judgment(job.job_id)
 
     report = run(Store(tmp_path / "t.db"), sheet, judge=judge)
-    assert sorted(calls) == list("abcdz")
+    assert sorted(calls) == list("aabbccddzz")
     assert (report.reviewed, report.skipped, report.pending) == (6, 1, 0)
     assert [write[0]["range"] for write in sheet.writes] == ["M2", "M3", "M7", "M6", "M5", "M4"]
 
@@ -695,7 +743,7 @@ def test_usage_limit_drains_inflight_calls_without_starting_more(tmp_path: Path)
         started.wait()
         if job.job_id == "f":
             raise ReviewerUnavailable("usage limit reached")
-        return judgment(job.job_id)
+        return judgment(job.job_id, base_score=60)
 
     report = run(Store(tmp_path / "t.db"), sheet, judge=judge)
     assert sorted(calls) == list("bcdef")
@@ -710,7 +758,7 @@ def test_reviewer_unavailable_stops_calls_but_publishes_prior_results(tmp_path: 
         calls.append(job.job_id)
         if job.job_id == "two":
             raise ReviewerUnavailable("usage limit reached")
-        return judgment(job.job_id)
+        return judgment(job.job_id, base_score=60)
 
     report = run(Store(tmp_path / "t.db"), sheet, judge=judge)
     assert calls == ["two"] and report.reviewed == 0 and report.pending == 3
@@ -840,7 +888,7 @@ def test_review_runs_the_configured_provider(tmp_path: Path, monkeypatch: pytest
     monkeypatch.setattr(subprocess, "run", execute)
     config = ReviewConfig.model_validate({"provider": provider, "codex_home": tmp_path / "codex"})
     report = review_rows(Store(tmp_path / "t.db"), cast(gspread.Worksheet, Worksheet([record()])), config)
-    assert report.reviewed == 1 and commands == [provider]
+    assert report.reviewed == 1 and commands == [provider, provider]
 
 
 def test_codex_rejects_claude_only_effort() -> None:
@@ -912,7 +960,7 @@ def test_blank_description_is_never_reviewed(tmp_path: Path) -> None:
         return judgment(job.job_id)
 
     report = run(Store(tmp_path / "t.db"), sheet, judge=judge)
-    assert judged == ["described"] and report.pending == 0
+    assert judged == ["described", "described"] and report.pending == 0
 
 
 def add_row(sheet: Worksheet, values: dict[str, str]) -> None:
@@ -933,7 +981,7 @@ def test_duplicate_changing_or_closing_leaves_reviewed_jobs_alone(tmp_path: Path
     # Dynacare's 27-posting group re-judged its unchanged members on each new posting and closure.
     add_row(sheet, record("three", Description="Plant three."))
     report = run(store, sheet, judge=judge)
-    assert judged == ["three"] and report.reviewed == 1 and report.pending == 0
+    assert judged == ["three", "three"] and report.reviewed == 1 and report.pending == 0
     judged.clear()
     sheet.rows[3][HEADERS.index("Status")] = "Closed"
     report = run(store, sheet, judge=judge)
@@ -952,7 +1000,7 @@ def test_unpublished_result_stays_pending_and_resumes_from_cache(tmp_path: Path)
 
     assert run(store, sheet, judge=judge).pending == 1
     assert run(store, sheet, judge=judge).reviewed == 1
-    assert calls == ["one"]
+    assert calls == ["one", "one"]
 
 
 def test_result_published_before_the_latest_content_stays_pending(tmp_path: Path) -> None:
@@ -963,7 +1011,7 @@ def test_result_published_before_the_latest_content_stays_pending(tmp_path: Path
     sheet.rows[1][HEADERS.index("Updated At")] = "2099-01-01T00:00:00-05:00"
     sheet.rows[1][HEADERS.index("AI Reviewed At")] = "2099-01-02T00:00:00-05:00"
     _, [job] = read_jobs(sheet.rows, ReviewReport())
-    assert needs_review(store, job, policy_hash(ReviewConfig()))
+    assert review_reason(store, job, policy_hash(ReviewConfig()))
 
 
 def test_skip_resumed_from_cache_still_counts_as_skipped(tmp_path: Path) -> None:
@@ -1038,7 +1086,7 @@ def test_skipped_jobs_publish_a_reject_without_calling_codex(tmp_path: Path) -> 
         return judgment(job.job_id)
 
     report = run(store, sheet, judge=judge)
-    assert judged == ["fit"]
+    assert judged == ["fit", "fit"]
     assert (report.reviewed, report.skipped, report.reject, report.recommend, report.pending) == (2, 1, 1, 1, 0)
     assert report.stats()["ai_skipped"] == 1
     rows = {row[HEADERS.index("Job ID")]: row for row in sheet.rows[1:]}
@@ -1077,7 +1125,7 @@ def test_identical_repost_reuses_its_twins_judgment_without_codex(tmp_path: Path
     # A repost under a new ID joins the group and changes its fingerprint; the twin's result still stands.
     add_row(sheet, record("repost", **{"Updated At": "2026-10-09T10:00:00-05:00"}))
     report = run(store, sheet, judge=judge)
-    assert judged == ["old"] and (report.reviewed, report.skipped, report.pending) == (1, 1, 0)
+    assert judged == ["old", "old"] and (report.reviewed, report.skipped, report.pending) == (1, 1, 0)
     rows = {row[HEADERS.index("Job ID")]: row for row in sheet.rows[1:]}
     assert rows["repost"][HEADERS.index("AI Score")] == rows["old"][HEADERS.index("AI Score")] == "78"
     assert rows["repost"][HEADERS.index("AI Notes")] == rows["old"][HEADERS.index("AI Notes")]
@@ -1086,7 +1134,7 @@ def test_identical_repost_reuses_its_twins_judgment_without_codex(tmp_path: Path
     assert (saved.canonical_job_id, saved.duplicate_job_ids) == ("repost", [])
 
 
-def test_identical_new_postings_in_one_run_cost_one_codex_call(tmp_path: Path) -> None:
+def test_identical_new_postings_in_one_run_share_one_confirmed_recommendation(tmp_path: Path) -> None:
     sheet = Worksheet([record("one"), record("two")])
     judged: list[str] = []
 
@@ -1095,7 +1143,7 @@ def test_identical_new_postings_in_one_run_cost_one_codex_call(tmp_path: Path) -
         return judgment(job.job_id)
 
     report = run(Store(tmp_path / "t.db"), sheet, judge=judge)
-    assert len(judged) == 1 and (report.reviewed, report.skipped) == (2, 1)
+    assert len(judged) == 2 and (report.reviewed, report.skipped) == (2, 1)
 
 
 @pytest.mark.parametrize("change", [{"Salary": "$70,000 CAD/year"}, {"Description": "Test dairy samples."},
@@ -1112,7 +1160,7 @@ def test_any_changed_field_still_goes_to_codex(tmp_path: Path, change: dict[str,
     run(store, sheet, judge=judge)
     add_row(sheet, record("new", **change))
     run(store, sheet, judge=judge)
-    assert judged == ["old", "new"]
+    assert judged == ["old", "old", "new", "new"]
 
 
 def test_twin_judged_under_another_policy_is_not_reused(tmp_path: Path) -> None:
@@ -1127,7 +1175,7 @@ def test_twin_judged_under_another_policy_is_not_reused(tmp_path: Path) -> None:
         return judgment(job.job_id)
 
     run(store, sheet, ReviewConfig(reasoning_effort="high"), judge=judge)
-    assert len(judged) == 1  # one fresh judgment, then its twin reuses it
+    assert judged == ["repost", "repost"]
 
 
 def test_twin_result_older_than_its_content_is_not_reused(tmp_path: Path) -> None:
@@ -1144,7 +1192,7 @@ def test_twin_result_older_than_its_content_is_not_reused(tmp_path: Path) -> Non
         return judgment(job.job_id)
 
     run(store, sheet, ReviewConfig(max_per_run=1), judge=judge)
-    assert len(judged) == 1
+    assert len(judged) == 2
 
 
 def test_twin_published_as_a_duplicate_is_not_reused(tmp_path: Path) -> None:
@@ -1161,7 +1209,7 @@ def test_twin_published_as_a_duplicate_is_not_reused(tmp_path: Path) -> None:
         return judgment("complete", duplicate_job_ids=["twin", "repost"])
 
     run(store, sheet, judge=judge)
-    assert judged == ["repost"]
+    assert judged == ["repost", "repost"]
 
 
 def test_bulk_publish_follows_resort_and_respects_new_skip(tmp_path: Path) -> None:
@@ -1169,7 +1217,7 @@ def test_bulk_publish_follows_resort_and_respects_new_skip(tmp_path: Path) -> No
     store = Store(tmp_path / "t.db")
 
     def judge(job: ReviewJob, group: list[ReviewJob], config: ReviewConfig) -> Judgment:
-        if job.job_id == "0":
+        if job.job_id == "0" and sheet.rows[1][HEADERS.index("Job ID")] == "0":
             sheet.rows[1][-1] = "Skip"
             sheet.rows[1:] = reversed(sheet.rows[1:])
         return judgment(job.job_id, notes="For " + job.job_id)
