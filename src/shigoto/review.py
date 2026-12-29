@@ -44,7 +44,7 @@ from shigoto.text import unverified_salary
 log = logging.getLogger(__name__)
 INPUT_COLUMNS = ["Job ID", "Title", "Company", "Location", "Salary", "Type", "Description", "Updated At", "Status"]
 PROMPT = files("shigoto").joinpath("review_prompt.md").read_text()
-POLICY_VERSION = "4"
+POLICY_VERSION = "5"
 PAY_FLOOR = 55000
 UNKNOWN_PAY_POINTS = -2.5
 NEAR_FLOOR = 0.95 * PAY_FLOOR  # screen for open offers and unknown hours only
@@ -58,10 +58,11 @@ _NEGOTIABLE = re.compile(
     re.IGNORECASE,
 )
 # Labelled or affirmative statements only: "casual dress" and "not a part-time role" aren't casual roles.
+# On-call wording goes to the model, since it can be a rota on top of regular hours.
 _CASUAL = re.compile(
     r"(?:employment type|job type|position type|status|type of (?:position|employment))\s*[:\-]\s*\**\s*"
-    r"(?:casual|part[- ]time|temporary part|on[- ]call)"
-    r"|\bis\s+an?\s+(?:casual|on[- ]call|part[- ]time|relief)\s+(?:position|role|job)\b",
+    r"(?:casual|part[- ]time|temporary part)"
+    r"|\bis\s+an?\s+(?:casual|part[- ]time|relief)\s+(?:position|role|job)\b",
     re.IGNORECASE,
 )
 _FULL_TIME = re.compile(r"\bfull[- ]?time\b", re.IGNORECASE)
@@ -83,10 +84,10 @@ class Blocker(StrictModel):
     evidence: str = Field(min_length=1, max_length=1000)
 
 
-class Progression(StrictModel):
-    level: Literal["practice", "ownership"]
-    duty: str = Field(pattern=r"\w")
-    path: str = Field(pattern=r"\w")
+class Career(StrictModel):
+    """What the job would add to her next application, separate from whether she can get it."""
+    value: Literal["step_up", "useful", "lateral", "detour"]
+    evidence: str = Field(pattern=r"\w")
 
 
 class Judgment(StrictModel):
@@ -94,7 +95,8 @@ class Judgment(StrictModel):
     duplicate_job_ids: list[str]
     base_score: int = Field(ge=0, le=100)
     ceiling: Literal[100, 84, 79, 74, 54]
-    progression: Progression | None
+    career: Career
+    schedule: str | None = Field(pattern=r"\w", max_length=300)
     verification: str | None = Field(pattern=r"\w", max_length=500)
     term: Literal["permanent", "short", "long", "unknown"]
     blockers: list[Blocker]
@@ -339,7 +341,8 @@ def rule_judgment(job: ReviewJob) -> Judgment | None:
         unknown = Pay(minimum=None, maximum=None, currency=None, unit="unknown", weekly_hours=None, max_weekly_hours=None,
                       scheduled_raise_to=None, negotiable=False)
         return Judgment(canonical_job_id=job.job_id, duplicate_job_ids=[], base_score=0,
-                        ceiling=54, term="unknown", progression=None,
+                        ceiling=54, term="unknown", schedule=None,
+                        career=Career(value="lateral", evidence="Not assessed"),
                         verification=None, conflicting_pay=[],
                         blockers=[Blocker(code="casual_role", evidence=casual.group(0))], category="Other",
                         notes=f'{SKIPPED}: the posting says "{casual.group(0)}".', pay=unknown)
@@ -572,16 +575,24 @@ def resolve_pay(result: Judgment, job: ReviewJob) -> tuple[float, int, str]:
     return UNKNOWN_PAY_POINTS, 74, "verify conflicting base pay" + (", " + note if note else "")
 
 
+CAREER_POINTS = {"step_up": 8, "useful": 3, "lateral": 0, "detour": 0}
+
+
 def rank(result: Judgment, pay_points: float, pay_cap: int) -> int:
+    """Half of fit, plus career value, pay and term. Recommend starts at 75, Maybe at 55."""
     fit = min(result.base_score, result.ceiling)
     cap = min(pay_cap, 29 if result.blockers else 100)
     if fit < 55 or cap < 55:
         return min(fit, cap)
-    if result.ceiling == 74 or result.verification or result.term == "short":
+    gap = result.ceiling == 74  # Not qualified yet, so she can't bank what the job would do for her.
+    career = 0 if gap else CAREER_POINTS[result.career.value]
+    total = 33 + 0.5 * fit + pay_points + career - (6 if result.term == "short" else 0)
+    # Shift the rest down so these Maybes keep their order instead of piling up at 74. A gap already
+    # lost its career points, so needing to verify that same gap costs nothing more.
+    if result.term == "short" or result.career.value == "detour" or cap == 74 or (result.verification and not gap):
+        total, cap = total - 8, min(cap, 74)
+    elif gap:
         cap = min(cap, 74)
-    term = {"permanent": 3, "long": 1, "unknown": 0, "short": -6}[result.term]
-    growth = {"practice": 3, "ownership": 5}[result.progression.level] if result.progression else 0
-    total = 33 + 0.5 * fit + pay_points + term + growth
     return min(max(55, floor(total + 0.5)), fit + 8, cap)
 
 
@@ -594,6 +605,8 @@ def finalize(result: Judgment, target: ReviewJob, canonical: ReviewJob) -> AIFie
         raise ValueError("Model notes are blank")
     if result.verification and not result.blockers:
         details.append(result.verification.strip().rstrip("."))
+    if result.schedule and not result.blockers:
+        details.append(result.schedule.strip().rstrip("."))
     if result.term == "short":
         details.append("short or seasonal contract")
     if pay_note and not result.blockers and (score >= 55 or pay_cap == 54):

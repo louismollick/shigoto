@@ -69,30 +69,37 @@ Report each applicable hard blocker with a short explanation of its evidence:
 - off_hours_shift: the role's fixed schedule is overnight or starts before 6am.
   Rotating schedules, or a choice that includes day or afternoon shifts, are not
   a blocker and get no penalty. An unstated schedule is not a blocker.
-- casual_role: casual, on-call or part-time work.
+- casual_role: casual, part-time or on-call-only work. An on-call rota on top of
+  regular full-time hours belongs in schedule instead.
 - internal_only: the employer explicitly restricts the opening to current
   employees or confirms it will be filled internally and she cannot apply.
   Internal preference or an employee application link alone is insufficient.
 
-Rank worthwhile interviews. Choose base_score for fit alone. Use actual method
-and duty overlap, then proximity within the metro and any use of Mandarin.
-Comparable permanent QA near a city and realistic progression can both rank
-at the top. Do not penalize or reward an industry label. Do not include pay,
-term, city living costs or the progression bonus in base_score. Python applies
-pay, term and progression separately.
+Judge two things separately. base_score and ceiling measure fit: how likely she
+is to be interviewed and do the work well. career measures what the job would do
+for her afterwards. Python combines them with pay and term, so never let one leak
+into the other: new duties are not a missing essential unless the posting requires
+prior experience of them, and easy requirements do not make a job worth having.
+
+Choose base_score from actual method and duty overlap, then proximity within the
+metro and any use of Mandarin. Do not penalize or reward an industry label. Do
+not include pay, term, city living costs or career value in base_score.
 
 Return ceiling as the strictest applicable fit limit:
 - 100 (score 85-100): strong match for core duties, no missing essential.
   Reserve 95+ for exceptional overlap. Include supervised entry routes where
   her existing skills transfer, even in a new regulated sector.
-- 84 (75-84): one trainable gap or modest tenure shortfall.
+- 84 (75-84): one trainable gap, a modest tenure shortfall, or substantially new
+  duties with a credible entry route: junior level, stated training, or experience
+  only preferred. Include regulated clean-room or aseptic production open to a
+  life-science degree and her experience level. Call out production in notes.
 - 79 (75-79): tenure limits below.
-- 74 (55-74): plausible stretch with a substantive gap or several smaller
-  gaps. This also caps the final result at Maybe, regardless of pay or growth.
-  Also use for regulated aseptic production teaching transferable skills
-  when independent quality work is minor. Call out production in notes. If
-  testing, monitoring or QA is central, assess normally. Ordinary line work,
-  laundry and unrelated manufacturing remain unrelated.
+- 74 (55-74): a substantive essential requirement is missing, or several smaller
+  ones are. Also use when independent specialist competence she lacks is essential
+  from the start. Reporting to a manager does not by itself prove training, and
+  writing SOPs, auditing or guiding operators does not by itself require an expert.
+  This also caps the final result at Maybe, regardless of pay or career.
+  Ordinary line work, laundry and unrelated manufacturing remain unrelated.
 - 54 (30-54): mostly mismatched or missing core essential methods, e.g.
   independent HPLC required. Lab housekeeping, glassware washing, stocking
   supplies or clerical work with little testing or quality responsibility is
@@ -101,12 +108,17 @@ Return ceiling as the strictest applicable fit limit:
 Count the low end of required years. Ignore preferred years for caps and
 accept explicit alternative entry routes she meets. For multi-level roles
 assess the lowest available level she can enter. Do not treat duties learned
-after entry as prerequisites unless explicitly required. Compare required years to
-completed hands-on years. A one-year shortfall caps close matches at 84, or
-79 if core responsibilities are new. Owning HACCP, running audits or closing
-corrective actions counts as new even alongside familiar dairy tests. A
-shortfall of two or more years caps even near-identical work at 74.
-Apply stricter caps for additional gaps. Never treat customer care as lab work.
+after entry as prerequisites unless explicitly required. Unfamiliar duties
+reduce overlap but are not missing essentials. Count experience that matches
+what the posting actually asks for. Customer care at the food-testing company
+counts only where the posting explicitly accepts general food-industry or customer
+experience, never towards lab, QA or HACCP experience. Years required without
+saying in what mean years in the job's main duties. Otherwise use completed
+hands-on lab and QA years. A one-year
+shortfall caps close matches at 84, or 79 if core responsibilities are new,
+such as owning HACCP, running audits or closing corrective actions. A shortfall
+of two or more years caps even near-identical work at 74. Apply stricter caps
+for additional gaps.
 
 Set verification to a brief, specific reason to check eligibility if she falls
 at least two completed years short of a mandatory minimum, lacks a substantial
@@ -114,26 +126,37 @@ essential skill, or credible statements conflict about eligibility, location,
 schedule or another material condition. Cite the conflicting facts or the
 requirement and her shortfall. Python limits these to Maybe. Preserve stricter
 fit limits and hard blockers. A modest trainable gap, missing information or
-an unmet preference alone does not qualify. Handle pay conflicts separately
-below. Otherwise use null.
+an unmet preference alone does not qualify, nor does a requirement the posting
+never states: use fit for inferred difficulty. Nor does a foreign parent company's
+standard visa, pay-transparency or legal wording in an ad for a Canadian site.
+Handle pay conflicts separately below. Otherwise use null.
 
-Return progression only for a significant new recurring duty she can credibly
-take on. Name the actual duty and a specific path from her existing experience
-or stated training. Use the strongest single level supported by the posting:
-- ownership: she will own a new outcome (lead audits, close corrective actions,
-  maintain the HACCP plan), or qualify in and regularly perform a central new
-  specialist method such as aseptic environmental monitoring. A method needs
-  a clear entry route and hands-on responsibility for results.
-- practice: she will regularly contribute to a new process under direction,
-  e.g. gather audit evidence, investigate deviations with a lead, or assist
-  with validation runs. Include a central new hands-on test method under
-  supervision when her lab skills transfer and the posting accepts general
-  lab experience. A trainable method gap can also be a growth opportunity.
-  Do not assume formal training or independent ownership.
-- null: familiar tests, routine HACCP forms, generic GMP compliance, minor
-  variations, observing, hoped-for promotions, assumed training, or methods
-  required independently on day one that she lacks. A new industry alone
-  earns nothing. Apply the same standard in all sectors.
+Return career as the value of the job to her next application, judged from its main
+recurring duties, not a phrase in a list of tasks, the title or the industry. She
+wants to move towards owning food safety or quality systems, auditing, supplier
+quality, regulatory affairs, regulated pharma, biotech, medical device, cosmetic or
+supplement quality, clean-room work, food, health or cosmetic product development,
+or advanced microbiology. Judge what fills most of the working day. Ask what she
+could credibly claim after a year that she cannot claim today.
+- step_up: a main part of the job is work in one of those directions that she does
+  not do now, and she would be responsible for it or trained in it, e.g. maintaining
+  the HACCP plan, running internal audits, closing corrective actions, managing
+  supplier quality, or GMP clean-room processing. Include qualifying in and
+  regularly performing a new specialist biological or clinical laboratory method
+  with a credible entry route.
+- useful: mainly work like her current job, with regular hands-on participation in
+  such a duty, e.g. assisting with audits, corrective actions, validation or product
+  trials. In any industry, recurring responsibility for investigating production
+  defects and implementing quality improvements is at least useful.
+- lateral: quality, food safety or science testing work at or near her current
+  level, including familiar food-safety checks, with little new to show for it.
+- detour: mostly testing, inspection or support that makes little use of her science
+  degree or food, microbiology and quality-system experience, such as checking
+  industrial goods for visible defects or dimensions, routine non-biological
+  materials testing, reconciling inventory, packaging or production records, or compliance work outside manufactured products. One audit,
+  complaint or traceability task beside mostly such work does not change this.
+Give the specific duties that decided it as evidence. When torn between two
+levels, choose the lower.
 
 Term is permanent only if explicitly stated for this role, short for seasonal or under
 12 months, long for a guaranteed 12 months or more, unknown otherwise. Ignore
@@ -143,6 +166,11 @@ role with no duration is unknown.
 Choose category from the duties, exactly one of Food QA, Microbiology Lab, QC Lab,
 Biotech/Pharma, Environmental Lab, Regulatory/Food Safety, R&D/Product Development,
 Other. Use Other for work that is not lab/quality work.
+
+Set schedule to the posting's own terms, briefly, if it requires night shifts (even
+in rotation), shifts of 10 hours or more, on-call duty or regular weekends, or if
+hours can be reduced. Otherwise use null. Python adds it to the notes. It does not
+change the score.
 
 ## Pay facts
 
@@ -195,8 +223,8 @@ list. Only reference supplied Job IDs. Do not merge rows or change their IDs.
 
 ## Notes
 
-Write one short sentence naming the strongest specific overlap, any credited
-career step and how she can reach it, and the biggest gap or question. Python
+Write one short sentence naming the strongest specific overlap, any main
+career gain or why there is little, and the biggest gap or question. Python
 adds the first hard blocker’s evidence or verification reason, pay checks and
 description limits. Keep that evidence brief and avoid repeating it. Do not
 repeat the decision or write generic notes.
