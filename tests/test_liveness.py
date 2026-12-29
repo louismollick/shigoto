@@ -17,7 +17,12 @@ from shigoto.models import Job, Liveness, SourceLink
 from shigoto.sources import ats, cloudflare, indeed, jobbank, linkedin_detail, oracle, successfactors, workday
 from shigoto.sources.indeed import IndeedAnswer
 
+UPS_ID = "UPBUPSGLOBALR26040439EXTERNALENGLOBAL"
+UPS_URL = f"https://www.jobs-ups.com/global/en/job/{UPS_ID}/QA-Specialist"
+
 CHECKS: list[tuple[Callable[[str, str], Liveness], PoliteSession, str, str, object]] = [
+    (ats.ups_liveness, ats._session, UPS_URL, UPS_ID,
+     '<script>phApp.ddo = {"jobDetail":{"data":{"job":{"jobSeqNo":"' + UPS_ID + '","postingStatus":"OPEN"}}}};</script>'),
     (workday.check_liveness, workday._session,
      "https://saputo.wd5.myworkdayjobs.com/en-US/Saputo_External_Careers/job/Toronto/QA_R1", "saputo:R1",
      {"jobPostingInfo": {"title": "QA", "jobReqId": "R1"}}),
@@ -942,6 +947,30 @@ def test_smartrecruiters_failure_preserves_pay_until_confirmed_removed(tmp_path:
         assert json.loads(raw)["salary"] == saved.salary and last_seen == f"t{i}"
     assert store.upsert(source._detail(board, posting, "Toronto"), "t5") == "changed"
     assert store.visible_jobs()[0].salary == ""
+
+
+def test_ups_other_open_job_is_inconclusive(monkeypatch: MonkeyPatch) -> None:
+    data = {"jobDetail": {"data": {"job": {"jobSeqNo": "other", "postingStatus": "OPEN"}}}}
+    monkeypatch.setattr(ats._session, "request", lambda *args, **kwargs: response(UPS_URL, data, 200))
+    assert ats.ups_liveness(UPS_URL, UPS_ID) == "unknown"
+
+
+def test_filled_ups_job_overrides_live_indeed(monkeypatch: MonkeyPatch, tmp_path: Path) -> None:
+    store = Store(tmp_path / "jobs.db")
+    add_apply(store, "indeed", "in-1", UPS_URL + "?utm_source=indeed&utm_medium=phenom-feeds")
+    monkeypatch.setattr(indeed, "check_liveness", lambda ids: {"in-1": IndeedAnswer("alive")})
+    monkeypatch.setattr("shigoto.liveness.now_iso", lambda: NOW)
+
+    def request(method: str, url: str, **kwargs: object) -> requests.Response:
+        assert url == UPS_URL and kwargs["allow_redirects"] is False
+        result = response(url, "<h2>The job you are trying to apply for has been filled.</h2>", 410)
+        result.raise_for_status()
+        return result
+
+    monkeypatch.setattr(ats._session, "request", request)
+    assert check_liveness(store, config())["closed"] == 1
+    assert store.conn.execute("SELECT closed_by_employer FROM jobs").fetchone()[0] == 1
+
 
 def test_jazzhr_employer_closure_overrides_live_aggregator(monkeypatch: MonkeyPatch, tmp_path: Path) -> None:
     store = Store(tmp_path / "jobs.db")

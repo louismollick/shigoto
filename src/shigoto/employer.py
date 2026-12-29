@@ -16,6 +16,8 @@ _AGGREGATORS = (".indeed.com", ".ziprecruiter.com", ".linkedin.com", ".whatjobs.
 _GREENHOUSE = re.compile(r"/([^/]+)/jobs/(\d+)/?")
 _LEVER = re.compile(r"/([^/]+)/([0-9a-f]{8}-[0-9a-f-]{27})(?:/.*)?")
 _ORACLE = re.compile(r"/hcmUI/CandidateExperience/[^/]+/sites/([^/]+)/(?:job|jobs/preview|requisitions/preview)/(\d+)/?")
+_UPS = re.compile(r"https://www\.jobs-ups\.com/(global/en|ca/en|ca/fr)/job/"
+                  r"(R[0-9]+|UPBUPSGLOBALR[0-9]+EXTERNAL[A-Z]+)/[^/?#\\\s.]+/?(?:[?#].*)?")
 
 
 def url_host(url: str) -> str:
@@ -37,6 +39,15 @@ def employer_link(apply_url: str) -> SourceLink | None:
     """The check for an apply URL's ATS, or None when we can't check that host or URL shape."""
     host = url_host(apply_url)
     path = urlsplit(apply_url).path if host else ""
+    if match := _UPS.fullmatch(apply_url):
+        # Canadian sitemaps use the short R number. The page always reports the full jobSeqNo.
+        region, language = match[1].split("/")
+        suffix = "EXTERNAL" + (language + region).upper()
+        code = match[2]
+        if code.startswith("R"):
+            code = f"UPBUPSGLOBAL{code}{suffix}"
+        if code.endswith(suffix):
+            return SourceLink("ups", code, f"https://{host}{path}")
     if match := re.fullmatch(r"https://([a-z0-9][-a-z0-9]*\.applytojob\.com)/apply/([a-zA-Z0-9]{10})"
                              r"(?:/[-\w]+)?/?(?:[?#].*)?", apply_url):
         return SourceLink("jazzhr", f"{host}:{match[2]}", f"https://{host}{path}")

@@ -33,6 +33,7 @@ _CHECKS: dict[str, Callable[[str, str], Liveness]] = {
     "greenhouse": ats.greenhouse_liveness,
     "lever": ats.lever_liveness,
     "jazzhr": ats.jazzhr_liveness,
+    "ups": ats.ups_liveness,
     "smartrecruiters": ats.smartrecruiters_liveness,
     "ashby": ats.ashby_liveness,
     "successfactors": successfactors.check_liveness,
@@ -42,7 +43,7 @@ _CHECKS: dict[str, Callable[[str, str], Liveness]] = {
     "zip_recruiter": ziprecruiter_detail.check_liveness,
 }
 ZIP_RECRUITER_MAX_UNKNOWN = 3  # consecutive inconclusive postings, usually a proxy or Cloudflare problem
-EMPLOYER_SOURCES = FULL_LISTING_SOURCES | {"oracle", "jazzhr"}
+EMPLOYER_SOURCES = FULL_LISTING_SOURCES | {"oracle", "jazzhr", "ups"}
 
 
 def reset_robots() -> None:
