@@ -89,19 +89,17 @@ def main() -> None:
 
 
 def review_retry_delay(stats: dict[str, int]) -> timedelta:
-    """Drain a healthy review backlog next tick; wait an hour after errors or no progress."""
+    """Drain a healthy review backlog immediately; wait an hour after errors or no progress."""
     if stats.get("ai_pending", 0) > 0 and stats.get("ai_reviewed", 0) > 0 and not stats.get("ai_errors", 0):
         return timedelta(0)
     return REVIEW_RETRY
 
 
 def serve(config: Config, sync_sheet: bool) -> None:
-    """Scheduler loop. The next run is due `interval_hours` after the last finished run
-    in the DB, so container restarts don't trigger extra scrapes. While waiting, a tick every
-    `tick_minutes` checks closures and drains successful review batches. Reviews otherwise
-    retry hourly, including after usage limits, failures or an empty queue."""
+    """Run healthy review batches back-to-back, checking scrape and closure deadlines between them."""
     interval, step = timedelta(hours=config.interval_hours), timedelta(minutes=config.tick_minutes)
-    next_review = datetime.now().astimezone() + REVIEW_RETRY
+    next_tick = datetime.now().astimezone() + step
+    next_review = datetime.now().astimezone()
     announced = None
     while True:
         store = Store(config.db_path)
@@ -113,16 +111,24 @@ def serve(config: Config, sync_sheet: bool) -> None:
             if due != announced:
                 log.info("next run at %s", due.isoformat(timespec="seconds"))
                 announced = due
-            time.sleep(min(step, due - now).total_seconds())
-            if datetime.now().astimezone() >= due:
+            wake = min(due, next_tick, next_review)
+            if wake > now:
+                time.sleep((wake - now).total_seconds())
                 continue
-            review_due = datetime.now().astimezone() >= next_review
+            tick_due = now >= next_tick
+            review_due = now >= next_review
+            if tick_due:
+                next_tick = now + step
+            if review_due:
+                next_review = now + REVIEW_RETRY
             try:
                 with run_lock(config):
-                    if review_due:
-                        # Keep the hourly backoff even if tick raises before returning stats.
-                        next_review = datetime.now().astimezone() + REVIEW_RETRY
-                    stats = tick(config, sync_sheet=sync_sheet, review_due=review_due)
+                    if tick_due:
+                        stats = tick(config, sync_sheet=sync_sheet, review_due=review_due)
+                    elif sync_sheet and config.review.enabled:
+                        stats = review(config).stats()
+                    else:
+                        continue
                     if review_due:
                         next_review = datetime.now().astimezone() + review_retry_delay(stats)
                 log.info("tick: %s", stats)
@@ -132,6 +138,7 @@ def serve(config: Config, sync_sheet: bool) -> None:
         try:
             with run_lock(config):
                 stats = run_once(config, sync_sheet=sync_sheet)
+            next_tick = datetime.now().astimezone() + step
             next_review = datetime.now().astimezone() + review_retry_delay(stats)
         except Exception:
             log.exception("run failed")

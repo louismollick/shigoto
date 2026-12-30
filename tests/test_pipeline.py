@@ -432,19 +432,21 @@ def test_tick_reconciles_status_and_reapplies_controls_only_on_change(
 
 
 @pytest.mark.parametrize("initial,following,expected", [
-    ({"ai_reviewed": 120, "ai_pending": 241}, {"ai_reviewed": 120, "ai_pending": 121}, [10, 20, 80]),
-    ({"ai_reviewed": 120, "ai_pending": 0}, {"ai_reviewed": 120, "ai_pending": 121}, [60, 70]),
-    ({"ai_reviewed": 0, "ai_pending": 241}, {"ai_reviewed": 120, "ai_pending": 121}, [60, 70]),
+    ({"ai_reviewed": 120, "ai_pending": 241}, {"ai_reviewed": 120, "ai_pending": 121}, [0, 0, 60]),
+    ({"ai_reviewed": 120, "ai_pending": 0}, {"ai_reviewed": 120, "ai_pending": 121}, [60, 60]),
+    ({"ai_reviewed": 0, "ai_pending": 241}, {"ai_reviewed": 120, "ai_pending": 121}, [60, 60]),
     ({"ai_reviewed": 120, "ai_pending": 241, "ai_errors": 1},
-     {"ai_reviewed": 120, "ai_pending": 121}, [60, 70]),
+     {"ai_reviewed": 120, "ai_pending": 121}, [60, 60]),
     ({"ai_reviewed": 120, "ai_pending": 241},
-     {"ai_reviewed": 1, "ai_pending": 240, "ai_errors": 1}, [10, 70]),
-    ({"ai_reviewed": 120, "ai_pending": 241}, {"ai_reviewed": 0, "ai_pending": 241}, [10, 70]),
-    ({"ai_reviewed": 120, "ai_pending": 241}, RuntimeError("Review unavailable"), [10, 70]),
+     {"ai_reviewed": 1, "ai_pending": 240, "ai_errors": 1}, [0, 60]),
+    ({"ai_reviewed": 120, "ai_pending": 241}, {"ai_reviewed": 0, "ai_pending": 241}, [0, 60]),
+    ({"ai_reviewed": 120, "ai_pending": 241}, RuntimeError("Review unavailable"), [0, 60]),
 ])
 def test_serve_drains_healthy_reviews_and_backs_off_after_errors_or_no_progress(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, initial: dict[str, int],
         following: dict[str, int] | Exception, expected: list[int]) -> None:
+    from shigoto.review import Failure, ReviewReport
+
     config = config_for(tmp_path / "t.db")
     config.review.enabled = True
     start = datetime(2026, 10, 29, 12, tzinfo=timezone.utc)
@@ -478,18 +480,24 @@ def test_serve_drains_healthy_reviews_and_backs_off_after_errors_or_no_progress(
         ticks.append(minute)
         if not review_due:
             return {}
+        return batch(config).stats()
+
+    def batch(config: Config) -> ReviewReport:
+        minute = int((now - start).total_seconds() / 60)
         reviews.append(minute)
         if len(reviews) == 1:
             if isinstance(following, Exception):
                 raise following
-            return following
-        return {"ai_reviewed": 121, "ai_pending": 0}
+            return ReviewReport(reviewed=following["ai_reviewed"], pending=following["ai_pending"],
+                                failures=[Failure(job_id="one", error="failed")] if following.get("ai_errors") else [])
+        return ReviewReport(reviewed=121)
 
     monkeypatch.setattr("shigoto.datetime", Clock)
     monkeypatch.setattr("shigoto.time.sleep", advance)
     monkeypatch.setattr(Store, "last_finished_run", lambda self: last_finished)
     monkeypatch.setattr("shigoto.run_once", run)
     monkeypatch.setattr("shigoto.tick", tick)
+    monkeypatch.setattr("shigoto.review", batch)
     with pytest.raises(KeyboardInterrupt):
         serve(config, sync_sheet=True)
     assert reviews == expected
